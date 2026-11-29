@@ -295,7 +295,7 @@ class SupabaseRest:
             cid_q = urllib.parse.quote(correction_id, safe="")
             self._request_json(
                 "PATCH",
-                f"/rest/v1/corrections?id=eq.{cid_q}&confirmation_status=eq.confirmed",
+                f"/rest/v1/corrections?id=eq.{cid_q}&confirmation_status=eq.confirmed&applied_at=is.null",
                 body={"applied_at": applied_at, "updated_at": applied_at},
                 prefer="return=minimal",
             )

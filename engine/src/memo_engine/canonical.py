@@ -10,7 +10,10 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from .geometry_validation import geometry_consistency_issues
-from .math_notation import SUPPORTED_LATEX_COMMANDS, normalize_visual_math, unsupported_latex_commands
+from .math_notation import (
+    SUPPORTED_LATEX_COMMANDS, TEACHER_INTERVAL, normalize_teacher_math,
+    normalize_visual_math, unsupported_latex_commands,
+)
 from .mathematical_consistency import check_canonical_mathematics
 from .metadata import MetadataValidationError, resolve_document_metadata
 from .structure import MAJOR_QUESTION_BOUNDARY_RE, find_question_ids, parse_mark_points
@@ -1110,9 +1113,19 @@ def _blocks_from_segments(
         text = _collapse(value)
         if not text or re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,2}\.?", text):
             return
-        if _looks_math_like(text):
+        teacher = bool(segment.get("teacher_correction_id"))
+        typed_math = teacher and (
+            TEACHER_INTERVAL.fullmatch(text) or re.fullmatch(r"\$[^$]+\$", text) or text.startswith("\\")
+        )
+        if typed_math or _looks_math_like(text):
             try:
-                latex = plain_math_to_latex(text)
+                if teacher:
+                    latex, error = normalize_teacher_math(text)
+                    if error or not latex:
+                        raise CanonicalizationError("TEACHER_MATH_NOTATION", "Check the notation in the saved solution.")
+                    validate_latex_subset(latex)
+                else:
+                    latex = plain_math_to_latex(text)
                 add_block({
                     "type": "math",
                     "semantic_role": "working",
@@ -1125,7 +1138,7 @@ def _blocks_from_segments(
                     },
                     "source_refs": refs,
                     "confidence": {"score": 0.95, "band": "green", "rationale": "Plain mathematical text used only within the approved deterministic subset."},
-                    "warnings": ["PLAIN_MATH_SOURCE"],
+                    "warnings": ["TEACHER_MATH_SOURCE" if teacher else "PLAIN_MATH_SOURCE"],
                 })
             except CanonicalizationError as exc:
                 issues.append({
@@ -1307,12 +1320,40 @@ def _semantic_lookup(semantic: dict[str, Any]) -> dict[tuple[str, int], dict[str
     return lookup
 
 
-def _mark_links(mark_type: str, blocks: list[dict[str, Any]]) -> list[str]:
+def _mark_links(mark_type: str, blocks: list[dict[str, Any]], descriptor: str = "") -> list[str]:
     if not blocks:
         return []
     math_blocks = [b for b in blocks if b["type"] == "math"]
     prose_blocks = [b for b in blocks if b["type"] != "math"]
     preferred = math_blocks or blocks
+
+    if re.search(r"\binterval\b", descriptor, re.I) and re.search(r"\bform\b", descriptor, re.I):
+        intervals = [block for block in math_blocks if TEACHER_INTERVAL.fullmatch(block["math"]["source_text"])]
+        if len(intervals) == 1:
+            return [intervals[0]["block_id"]]
+    if re.search(r"\bidentify\b.+\bwithin the interval\b", descriptor, re.I):
+        counts = [block for block in prose_blocks if re.fullmatch(
+            r"hence \d+ (?:values?|calls?)", block.get("text", ""), re.I
+        )]
+        if len(counts) == 1:
+            return [counts[0]["block_id"]]
+    probability = re.fullmatch(r"Find (P\([A-Z](?:∩[A-Z])?\))", descriptor, re.I)
+    if probability:
+        label = probability[1].replace("∩", r"\cap")
+        target = [block for block in math_blocks if "".join(block["math"]["canonical_latex"].split()).startswith(
+            label + "="
+        )]
+        if len(target) == 1:
+            return [target[0]["block_id"]]
+    if re.search(r"\bgive the percentage\b", descriptor, re.I):
+        percentage = [block for block in math_blocks if block["math"]["canonical_latex"].endswith(r"\%")]
+        if len(percentage) == 1:
+            return [percentage[0]["block_id"]]
+    if re.search(r"\bconclude independence\b", descriptor, re.I):
+        conclusion = [block for block in math_blocks if r"\text{ are independent events}" in
+                      block["math"]["canonical_latex"]]
+        if len(conclusion) == 1:
+            return [conclusion[0]["block_id"]]
 
     if mark_type in {"answer", "consistent_accuracy", "conclusion", "graph_feature", "selection"}:
         return [preferred[-1]["block_id"]]
@@ -1579,7 +1620,7 @@ def _marking_points_for_alternatives(
                 "type": mark_type,
                 "count": int(point.get("count") or 1),
                 "descriptor": descriptor,
-                "applies_to_block_ids": _mark_links(mark_type, blocks),
+                "applies_to_block_ids": _mark_links(mark_type, blocks, raw_descriptor),
                 "source_shorthand": source_shorthand,
                 "consistent_accuracy": {
                     "enabled": mark_type == "consistent_accuracy",
@@ -1723,6 +1764,15 @@ def _build_item_tree(
             segments = _content_segments(qdata, source_segments)
             evidence_summary = _source_evidence_summary(qdata, source_segments, segments)
             if child_paths:
+                override = qdata.get("content_override") or {}
+                if override.get("shared_prompt_confirmed") and override.get("question_text"):
+                    # Keep the amended common wording once, ahead of both
+                    # children. It is context, never scored working.
+                    segments = [{
+                        "text": override["question_text"], "content_role": "question_prompt",
+                        "source_ref": next((s["source_ref"] for s in source_segments if s.get("source_ref")),
+                                           {"file_id": "source_1", "page": qdata["source_page"]}),
+                    }, *segments]
                 context_blocks = _blocks_from_segments(qid, "context", segments, issues)
             else:
                 source_branches = _split_alternative_segments(segments)
@@ -3074,6 +3124,27 @@ def build_canonical_memo(
                     # Source-based review and the bounded numeric checker are independent.
                     # The numeric audit remains not_checked, even when no additional decision is needed.
                     continue
+                qdata = qmap.get(item["number"]) or {}
+                points = qdata.get("mark_points") or []
+                unchecked_checks = [c for c in checks if c["status"] == "not_checked"]
+                if points and all(p.get("notation") in {"teacher_scheme_confirmed", "teacher_semantic_confirmed"} for p in points):
+                    # A completed, source-specific decision covers the displayed
+                    # working. Keep the independent limitations in the audit.
+                    reviewed = {b["math"]["canonical_latex"] for b in _iter_blocks([item])
+                                if "TEACHER_MATH_SOURCE" in b.get("warnings", [])}
+                    source_conclusion = bool(re.search(
+                        r"(?i)\bwithhold\b.+\bconclusion\b", qdata.get("teacher_marking_text") or ""
+                    ))
+                    if all(
+                        (c["displayed_expression"] in reviewed and c.get("reason") in {
+                            "unsupported_token", "unsupported_latex", "pair_or_interval",
+                        }) or (source_conclusion and re.fullmatch(
+                            r"\\therefore(?:\{\})?\s*P\([A-Z]\\cap(?:\{\})?\s*[A-Z]\)\s*=\s*P\([A-Z]\)P\([A-Z]\)"
+                            r"\s*\\therefore(?:\{\})?\s*[A-Z]\\text\{ and \}[A-Z]\\text\{ are independent events\}",
+                            c["displayed_expression"],
+                        )) for c in unchecked_checks
+                    ):
+                        continue
                 unchecked={"level":"amber","category":"mathematical_expression_not_checked","affected_id":item["number"],
                            "message":"Some displayed source mathematics is outside the bounded checker; verify it before confirming the marking interpretation.",
                            "suggestions":[{"displayed_expression":c["displayed_expression"],"reason":c.get("reason"),"source_refs":c.get("source_refs",[])} for c in checks if c["status"]=="not_checked"]}

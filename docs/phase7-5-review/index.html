@@ -1242,7 +1242,20 @@ async function moveReview(direction){if(blockUnsavedWorkspaceNavigation())return
 async function skipCurrentReview(){if(blockUnsavedWorkspaceNavigation())return;saveDraft();reviewQueue=skipReviewQueue(reviewQueue);writeQueueState(reviewQueue);if(reviewQueue.selected_id)await navigateReview(reviewQueue.selected_id);else{$('#choices').classList.add('hide');$('#decisionCard').classList.add('hide');$('#advancedReview').open=true;$('#applicationRecovery').classList.add('hide');$('#queuePosition').textContent='All current items are deferred';status('Skipped for now. The change remains unresolved; the Question summary is still available and nothing has been applied.','success')}}
 const markToolCategories=new Set(['item_total_mismatch','mark_arithmetic_mismatch','question_total_mismatch','subtotal_sum_unexpected','document_total_mismatch']);
 const numberingToolCategories=new Set(['unlabeled_mark_bearing_question','numbering_jump','suspicious_question_identifier','scored_major_precedes_subquestions']);
-function configureCorrectionTools(ex,suggestionCount){const select=$('#correctionTool'),options=[];if(suggestionCount)options.push(['suggested','Suggested fix']);if(markToolCategories.has(ex.category))options.push(['marks','Marks']);if(ex.category==='mathematical_consistency_conflict')options.push(['content','Content'],['file','Evidence / Photo']);else options.push(['numbering','Numbering'],['content','Content'],['file','Evidence / Photo']);select.innerHTML=options.map(([value,label])=>`<option value="${value}">${label}</option>`).join('');setCorrectionTool(options[0]?.[0]||'content')}
+function allowNumberingTool(ex){
+ return !['mathematical_consistency_conflict','mathematical_expression_not_checked',
+  'math_plain_text_ambiguous','visual_math_notation_uncertain','visual_math_notation_ambiguous',
+  'post_correction_source_decision'].includes(ex.category);
+}
+function configureCorrectionTools(ex,suggestionCount){
+ const select=$('#correctionTool'),options=[];
+ if(suggestionCount)options.push(['suggested','Suggested fix']);
+ if(markToolCategories.has(ex.category))options.push(['marks','Marks']);
+ if(allowNumberingTool(ex))options.push(['numbering','Numbering']);
+ options.push(['content','Content'],['file','Evidence / Photo']);
+ select.innerHTML=options.map(([value,label])=>'<option value="'+value+'">'+label+'</option>').join('');
+ setCorrectionTool(options[0]?.[0]||'content');
+}
 function setCorrectionTool(value){const selected=value||'content',typed=selected==='marks';$('#correctionTool').value=selected;$('#suggestionBlock').classList.toggle('hide',selected!=='suggested');$('#typedCorrectionBlock').classList.toggle('hide',!typed);$('#numberingCorrectionBlock').classList.toggle('hide',selected!=='numbering');$('#contentCorrectionBlock').classList.toggle('hide',selected!=='content');$('#fileCorrectionBlock').classList.toggle('hide',selected!=='file');if(typed){$('#typedToolMode').textContent='Mark allocation · single item';$('#typedToolTitle').textContent='MARK ALLOCATION';$('#typedText').placeholder='Enter the question total and complete marking scheme. Use one marking point per line.'}}
 async function renderApplicationRecovery(ex){const host=$('#applicationRecovery');failedCorrection=await failedCorrectionFor(ex);if(!failedCorrection){host.classList.add('hide');return false}const patch=failedCorrection.proposed_patch||{},points=markingSchemeText(patch.mark_points||[]),qid=String(patch.question_id||patch.target_id||ex.affected_id||''),total=patch.printed_marks??patch.expected_total??'';host.classList.remove('hide');host.innerHTML=`<h3>Previous change could not be applied</h3><p>I could not apply your earlier change to Question ${esc(majorQuestionId(qid))}. Nothing was changed.</p><div class="status">You previously asked me to:<br><b>Add Question ${esc(qid)}</b><br>${esc(total)} marks</div><button class="primary editPrevious">Edit previous change</button><button class="dangerLite withdrawPrevious">Withdraw this change</button><button class="secondary skipPrevious">Skip for now</button><details><summary>Technical details</summary><div><code>${esc(ex.category)}</code></div><div>${esc(ex.message)}</div><div>Correction: <code>${esc(failedCorrection.id)}</code></div></details><div class="revisionEditor hide"><label>Question</label><input class="revisionQuestion" value="${esc(qid)}"><label>Total</label><input class="revisionTotal" type="number" value="${esc(total)}"><label>Marking scheme</label><textarea class="revisionMarking">${esc(points)}</textarea><button class="primary submitRevision">Review amended change</button></div>`;host.querySelector('.editPrevious').onclick=()=>host.querySelector('.revisionEditor').classList.toggle('hide');host.querySelector('.skipPrevious').onclick=()=>skipCurrentReview();host.querySelector('.withdrawPrevious').onclick=()=>submitCorrectionRevision('withdraw',host);host.querySelector('.submitRevision').onclick=()=>submitCorrectionRevision('amend',host);return true}
 async function submitCorrectionRevision(action,host){const patch=failedCorrection?.proposed_patch||{},questionId=host.querySelector('.revisionQuestion')?.value.trim()||'',total=Number(host.querySelector('.revisionTotal')?.value),markingText=host.querySelector('.revisionMarking')?.value.trim()||'',typedText=action==='withdraw'?`Withdraw previous correction ${failedCorrection.id}`:`Amend previous correction ${failedCorrection.id}: ${questionId}, ${total} marks\n${markingText}`;await submitAndInterpret({job_id:jobId,exception_id:currentException.id,input_kind:'typed',typed_text:typedText,correction_revision:{action,supersedes_correction_id:failedCorrection.id,question_id:questionId,printed_marks:total,marking_text:markingText}})}
@@ -1471,7 +1484,53 @@ function showNumberedMarking(model,structure,prefill=null){
  });
  $('#numberedMarkText').focus();
 }
+function renderPostCorrectionDecision(ex,structure){
+ const host=$('#decisionCard'),hint=ex.suggestions?.[0]||{};
+ const matches=(structure?.questions||[]).filter(q=>q.question_id===ex.affected_id
+  &&q.source_page===hint.source_page&&q.source_block_index===hint.source_block_index
+  &&q.source_character_offset===hint.source_character_offset);
+ const question=matches.length===1?matches[0]:null;
+ host.replaceChildren();
+ const paragraph=(value,className='')=>{
+  const p=document.createElement('p');p.className=className;p.textContent=value;host.append(p);
+ };
+ paragraph(ex.message,'decisionLead');
+ const working=hint.saved_working||[],marking=hint.saved_marking||'',ca=hint.teacher_decision==='consistent_accuracy';
+ if(working.length)paragraph('Saved working: '+working.map(readableWorking).join(' · '),'decisionWorking');
+ if(marking){
+  const list=document.createElement('ul');list.className='decisionMarks';
+  for(const line of marking.split('\n')){const item=document.createElement('li');item.textContent=line;list.append(item)}
+  host.append(list);
+  if(ca)paragraph('Keep the current mark total. Say which result carries forward and whether to use it for the interval, the count or the percentage.');
+  else paragraph('The saved marking scheme will be carried forward.');
+ }
+ if(hint.original_prompt)paragraph('Printed: '+hint.original_prompt,'decisionWorking');
+ const proposal={target:ex.affected_id,question,questionText:hint.question_text||'',
+  solutionLines:hint.solution_lines||[],markingText:marking};
+ const complete=question&&(proposal.questionText||proposal.solutionLines.length);
+ if(complete)paragraph('Suggested: '+(proposal.questionText||proposal.solutionLines.join(' · ')),'decisionWorking');
+ if(hint.scope)paragraph('This changes the shared wording for both subquestions. Their saved working and marks stay in place.');
+ const actions=document.createElement('div');actions.className='decisionActions';host.append(actions);
+ const button=(id,label,isPrimary,action)=>{
+  const el=document.createElement('button');el.id=id;el.className=isPrimary?'primary':'secondary';el.textContent=label;
+  el.onclick=teacherAction(action);actions.append(el);
+ };
+ if(complete)button('acceptDecision','Accept suggestion',true,anchor=>submitContent(proposal,anchor));
+ if(question)button('editDecision',ca?'Edit CA marking':'Edit wording or working',!complete,()=>{
+  manualEditQuestion=question;
+  $('#contentTarget').value=question.question_id;$('#contentTarget').readOnly=true;
+  openTeacherEditor('content',{questionText:proposal.questionText,working:(proposal.solutionLines.length?
+   proposal.solutionLines:working).join('\n'),marking});
+  $(ca?'#contentMarking':proposal.questionText?'#contentQuestion':'#contentSolution').focus();
+ });
+ if(!question)paragraph('The question could not be located on its original page. Refresh before editing.');
+ button('reviewLater','Review later',false,()=>skipCurrentReview());
+}
 function renderTeacherDecision(ex,structure,normalized){
+ if(ex.category==='post_correction_source_decision'){
+  renderPostCorrectionDecision(ex,structure);
+  return;
+ }
  const host=$('#decisionCard'),family=familyDecision(ex,currentConfirmed),calc=calculationDecision(ex);
  const semanticProgress=semanticConflictProgress(ex,currentActive,currentStaged);
  const companion=ex.decision_group?.findings?.find(item=>item.category==='marking_interpretation_review');
@@ -1551,6 +1610,7 @@ function renderTeacherDecision(ex,structure,normalized){
 async function renderChoices(ex){
  currentCorrection=null;$('#recoveryPanel').classList.add('hide');$('#proposalPanel').classList.add('hide');$('#choices').classList.remove('hide');$('#typedText').value='';$('#numberingCurrent').value=normalizedQuestionId(ex?.affected_id);$('#numberingCorrect').value='';$('#photoInput').value='';$('#fileInput').value='';
  $('#contentTarget').value=normalizedQuestionId(reviewQuestionId(ex));$('#contentQuestion').value='';$('#contentSolution').value='';$('#contentMarking').value='';
+ $('#manualNumbering').classList.toggle('hide',!allowNumberingTool(ex));
  const grouped=ex.category==='question_allocation_pairing_ambiguous',semantic=ex.category==='ambiguous_mark_semantics',visualAssociation=ex.category==='visual_evidence_association_uncertain',visualMarkChange=ex.category==='visual_mark_change_review',visualReview=String(ex.category||'').startsWith('visual_evidence_'),applicationFailure=String(ex.category||'').startsWith('correction_'),ids=grouped?compositeQuestionIds(ex.affected_id):[];
  $('.toolLabel').classList.toggle('hide',grouped||semantic||visualAssociation||visualMarkChange||applicationFailure);$('#correctionTool').classList.toggle('hide',grouped||semantic||visualAssociation||visualMarkChange||applicationFailure);
  const parentDirect=ex.category==='question_total_mismatch'&&!isDependent(ex,currentActive,currentStaged,stagedTargetSet(currentStaged,currentProjection)),parentHost=$('#parentReconciliation');parentHost.classList.toggle('hide',!parentDirect);parentHost.innerHTML='';if(parentDirect){const structure=await ensureStructure(),model=effectiveParentOverlay(structure,currentActive,currentStaged,String(ex.affected_id),currentConfirmed),source=model.source_subtotal,original=model.original_converter_total,effective=model.effective_staged_total,difference=model.difference;parentHost.innerHTML=`<b>Question ${esc(ex.affected_id)} does not add up</b><div class="parentTotals"><div class="parentTotal"><span>Memo subtotal</span><strong>${esc(source??'not detected')}</strong></div><div class="parentTotal"><span>Original converter total</span><strong>${esc(original)}</strong></div><div class="parentTotal"><span>Current staged child total</span><strong>${esc(effective)}</strong></div><div class="parentTotal"><span>Difference</span><strong>${esc(difference??'not available')}</strong></div></div><button class="secondary sourceSubtotalWrong">The memo total is wrong — use ${esc(effective)}</button><button class="secondary inspectChildren">The memo total is correct — check a subquestion</button><button class="secondary deferParent">Skip for now</button><p class="muted">No marks are invented. The current staged child total uses only effective confirmed changes.</p>`;const wrong=parentHost.querySelector('.sourceSubtotalWrong');wrong.onclick=()=>submitAndInterpret({job_id:jobId,exception_id:ex.id,input_kind:'typed',typed_text:`Question ${ex.affected_id} source subtotal is wrong; reconcile it to the deterministic effective child total ${effective}.`,parent_reconciliation:{choice:'source_wrong',effective_total:Number(effective)}});parentHost.querySelector('.inspectChildren').onclick=()=>{status('Check the subquestion list and edit the item that is wrong. The question total remains waiting.','warn');revealReviewControl($('#questionWorkspace'),'start')};parentHost.querySelector('.deferParent').onclick=()=>skipCurrentReview()}
@@ -1795,6 +1855,10 @@ async function submitContent(values=null,button=null){
   return;
  }
  const markPoints=markingText?parseStructuredMarking(markingText,{profile:ordinaryMathShorthandProfile(question,{})}).points:[];
+ if(currentException.category==='post_correction_source_decision'&&currentException.suggestions?.[0]?.teacher_decision==='consistent_accuracy'
+   &&!markPoints.some(point=>point.code==='CA')){
+  throw Error('Choose which marking point should use CA and describe what earlier work it follows.');
+ }
  await submitAndInterpret({...scope,content_correction:{
   target_id:target,source_block_index:question.source_block_index??null,question_text:questionText,
   solution_lines:solutionLines,mark_points:markPoints,teacher_initiated:manualEditTarget===question.question_id&&!!manualEditTarget,

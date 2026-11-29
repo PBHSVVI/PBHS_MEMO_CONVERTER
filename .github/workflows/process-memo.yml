@@ -12,7 +12,7 @@ on:
         description: "Ordinary processing or authorised saved-evidence revalidation"
         type: choice
         default: process
-        options: [process, revalidate_coordinates, revalidate_marking, revalidate_guideline, revalidate_admission, revalidate_reference, revalidate_review_preparation]
+        options: [process, revalidate_coordinates, revalidate_marking, revalidate_guideline, revalidate_admission, revalidate_reference, revalidate_review_preparation, revalidate_post_correction]
 
 permissions:
   contents: read
@@ -150,6 +150,8 @@ jobs:
             python -m engine.src.memo_engine.marking_revalidation "$MEMO_JOB_ID" --replay-reference
           elif [ "$MEMO_OPERATION" = revalidate_review_preparation ]; then
             python -m engine.src.memo_engine.marking_revalidation "$MEMO_JOB_ID" --prepare-review
+          elif [ "$MEMO_OPERATION" = revalidate_post_correction ]; then
+            python -m engine.src.memo_engine.marking_revalidation "$MEMO_JOB_ID" --post-correction
           else
             python -m engine.src.memo_engine.cli run-job "$MEMO_JOB_ID"
           fi

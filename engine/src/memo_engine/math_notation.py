@@ -105,3 +105,26 @@ def normalize_visual_math(value: Any) -> tuple[str | None, str | None]:
     if not _balanced_braces(normalized):
         return None, "VISUAL_MATH_BRACES_INVALID"
     return normalized, None
+
+
+TEACHER_INTERVAL = re.compile(r"\([-+]?\d+(?:[,.]\d+)?\s*;\s*[-+]?\d+(?:[,.]\d+)?\)")
+
+
+def normalize_teacher_math(value: str) -> tuple[str | None, str | None]:
+    """Translate confirmed mathematical working without escaping its math commands."""
+    value = value.removeprefix("$").removesuffix("$") if re.fullmatch(r"\$[^$]+\$", value) else value
+    value = re.sub(r"(?i)^sigma(?=\s*=)", lambda _: r"\sigma{}", value)
+    value = re.sub(r"(?<=\d)\s*%(?![A-Za-z])", lambda _: r"\%", value)
+    value = re.sub(
+        r"^P\((at (?:least|most)|exactly) (\d+)\)(?=\s*=)",
+        lambda match: rf"P(\text{{{match[1]} }}{match[2]})",
+        value,
+    )
+    for char, latex in (("−", "-"), ("²", "^{2}"), ("³", "^{3}")):
+        value = value.replace(char, latex)
+    normalized, issue = normalize_visual_math(value)
+    if issue or normalized is None:
+        return normalized, issue
+    if re.search(r"(?<!\\)%|\$|\\(?![A-Za-z%])", normalized):
+        return None, "TEACHER_MATH_ESCAPE_UNSUPPORTED"
+    return normalized, None

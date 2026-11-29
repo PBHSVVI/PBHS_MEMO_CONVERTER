@@ -80,6 +80,10 @@ def _normalise_expression(value: str) -> str:
     if len(value) > MAX_INPUT_LENGTH:
         raise _UnsupportedExpression("input_length_limit")
     text = value.strip()
+    # A probability label names the result. Check the arithmetic to its
+    # right, leaving the choice of events and formula to source review.
+    event = r"(?:[A-Z]+'?(?:\s*(?:\\(?:cap|cup)(?:\{\})?|[∩∪])\s*[A-Z]+'?)*|(?:\\text\{(?:at (?:least|most)|exactly) \}|(?:at (?:least|most)|exactly) )\d+)"
+    text = re.sub(rf"^P\({event}\)(?:\s*(?:\\times(?:\{{\}})?|[×·])\s*P\({event}\))?\s*=\s*(?=[(+-]?\s*(?:\d|\\frac\b))", "", text, count=1)
     if re.search(r"\d\s+\d",text):
         raise _UnsupportedExpression("ambiguous_numeric_spacing")
     # These are LaTeX spacing commands, not decimal/list commas or intervals.

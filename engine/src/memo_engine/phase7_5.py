@@ -819,6 +819,12 @@ def _apply_replace_item_content(
             return None, mark_issue
         trial_question = _question(trial, target_id, source_block)
         normalized_points = list((trial_question or {}).get("mark_points") or [])
+        reviewed_category = patch.get("source_exception_category") or category
+        if reviewed_category in {
+            "marking_interpretation_review", "mathematical_consistency_conflict", "post_correction_source_decision",
+        } and patch.get("reinterpretation_method") in {"structured_content_editor", "structured_numbered_marking"}:
+            for point in normalized_points:
+                point["notation"] = "teacher_scheme_confirmed"
         mark_total = (applied_marks or {}).get("mark_total")
         calc_mode = (applied_marks or {}).get("mark_calculation_mode")
         trial_question["teacher_marking_text"] = "\n".join(
@@ -846,6 +852,8 @@ def _apply_replace_item_content(
             "correction_id": correction_id,
             "question_text": question_text or None,
             "solution_lines": solution_lines,
+            **({"shared_prompt_confirmed": True} if category == "post_correction_source_decision"
+               and question_text and question.get("printed_marks") is None else {}),
         }
     trial_question["correction_overlay"] = {
         "correction_id": correction_id,

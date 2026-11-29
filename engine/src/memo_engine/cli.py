@@ -532,11 +532,12 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 if admitted:
                     db.add_event(job, "reference_guideline_numbering_resolved", "structure", {"verified_questions": admitted})
 
-            if applied_corrections:
-                applied_at = utc_now()
+            unapplied_ids = {row["id"] for row in confirmed_corrections if not row.get("applied_at")}
+            newly_applied = [item["correction_id"] for item in applied_corrections
+                             if item["correction_id"] in unapplied_ids]
+            if newly_applied:
                 db.mark_corrections_applied(
-                    [item["correction_id"] for item in applied_corrections],
-                    applied_at,
+                    newly_applied, utc_now(),
                 )
 
             db.add_event(
@@ -557,6 +558,9 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         structure_path = f"{job['user_id']}/{job['id']}/internal/structure.json"
         db.upload_json(BUCKET, structure_path, structure)
 
+        if confirmed_corrections:
+            from .post_correction_review import reconcile_post_correction_review
+            reconcile_post_correction_review(structure, normalized)
         structural_exceptions = structure["exceptions"]
 
         job = db.patch_job(

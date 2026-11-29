@@ -29,11 +29,9 @@ def deterministic_semantic(point: dict[str, Any]) -> tuple[str | None, str | Non
     desc = _norm(point.get("descriptor"))
     existing = point.get("semantic")
 
-    # A semantic decision becomes authoritative only after the teacher has
-    # reviewed the conflict and confirmed the resulting correction.  Raw or
-    # newly typed shorthand still follows the ordinary deterministic + AI
-    # cross-check below.
-    if point.get("notation") == "teacher_semantic_confirmed":
+    # These tags record a completed review of a meaning or complete scheme.
+    # Teacher-entered shorthand still needs the ordinary semantic cross-check.
+    if point.get("notation") in {"teacher_scheme_confirmed", "teacher_semantic_confirmed"}:
         allowed = ALLOWED_BY_CODE.get(code)
         if existing and allowed is not None and existing in allowed:
             return str(existing), "teacher_confirmed_semantic"

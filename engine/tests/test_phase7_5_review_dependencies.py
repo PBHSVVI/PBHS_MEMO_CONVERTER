@@ -351,4 +351,4 @@ def test_mathematical_conflict_uses_teacher_language_and_content_tool():
     assert "mathematical_consistency_conflict:'Displayed calculation needs checking'" in html
     assert "case 'mathematical_consistency_conflict'" in html
     assert "The system will not change the answer automatically." in html
-    assert "if(ex.category==='mathematical_consistency_conflict')options.push(['content','Content']" in html
+    assert "if(allowNumberingTool(ex))options.push(['numbering','Numbering'])" in html
