@@ -85,6 +85,7 @@ def test_processing_monitor_stops_timer_after_complete_observation():
     html = PAGE.read_text(encoding="utf-8")
     monitor = html[html.index("function monitorProcessing") : html.index("// END RESILIENT PROCESSING MODEL")]
     assert "await waitStable()" in monitor
-    assert "clearInterval(processingTimer)" in monitor
-    assert "processingTimer=null" in monitor
+    assert monitor.index("stopProcessingTimer()") < monitor.index("await resumeFlow(terminal)")
+    assert "clearInterval(processingTimer)" in html
+    assert "processingTimer=null" in html
     assert "if(monitorPromise)return monitorPromise" in monitor

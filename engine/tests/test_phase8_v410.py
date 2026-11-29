@@ -130,7 +130,7 @@ def test_v410_recovery_and_progressive_disclosure_contract():
     assert "selected!=='suggested'" in html
     assert "You can safely leave this page and return later" in html
     assert "Estimated remaining:" not in html and "Estimating…" not in html
-    assert "setInterval(()=>currentJobData&&updateProcessingPanel(currentJobData),1000)" in html
+    assert "setInterval(updateProcessingElapsed,1000)" in html
     assert "['failed','failed_retryable'].includes(j.status)" in html
     assert "monitorProcessing()" in html and "getSession" in html
     assert "if(!normal.length)" in html

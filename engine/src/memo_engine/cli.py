@@ -560,7 +560,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
 
         if confirmed_corrections:
             from .post_correction_review import reconcile_post_correction_review
-            reconcile_post_correction_review(structure, normalized)
+            reconcile_post_correction_review(structure, normalized, confirmed_corrections)
         structural_exceptions = structure["exceptions"]
 
         job = db.patch_job(

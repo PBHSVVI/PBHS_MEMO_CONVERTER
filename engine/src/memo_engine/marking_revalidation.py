@@ -152,14 +152,15 @@ def preview_admission(job: dict, source: bytes, originals: dict[str, bytes], *,
         else:
             reference = apply_reference_results(structure, reference_results, pending_numbering=pending_numbering)
     if corrections is not None:
-        from .corrections import apply_confirmed_corrections
+        from .corrections import apply_confirmed_corrections, effective_correction_history
         from .post_correction_review import reconcile_post_correction_review
         from .reference_replay import apply_renumbered_reference_results
         structure, applied, issues = apply_confirmed_corrections(structure, normalized, corrections, visual)
-        if issues or {item["correction_id"] for item in applied} != {row["id"] for row in corrections}:
+        effective, _ = effective_correction_history(corrections)
+        if issues or {item["correction_id"] for item in applied} != {row["id"] for row in effective}:
             raise ValueError("Saved teacher work did not replay intact")
         apply_renumbered_reference_results(structure, pending_numbering, applied)
-        reconcile_post_correction_review(structure, normalized)
+        reconcile_post_correction_review(structure, normalized, corrections)
     if build_semantic_plan(structure)[1]:
         raise ValueError("Admission preview would require fresh semantic interpretation")
     semantic = interpret_semantics(structure)
@@ -172,7 +173,7 @@ def preview_admission(job: dict, source: bytes, originals: dict[str, bytes], *,
     conflicts = new_math["conflict_count"]
     prepared = {}
     if corrections is not None:
-        prepared = _verify_post_correction_replay(prior, canonical, validation, len(corrections))
+        prepared = _verify_post_correction_replay(prior, canonical, validation, len(applied))
     elif review_exceptions is not None:
         prepared = _verify_prepared_review(prior, canonical, old_math, new_math, review_exceptions,
                                            structure["exceptions"] + semantic["exceptions"] + canonical_exceptions)
@@ -194,14 +195,16 @@ def _verify_post_correction_replay(prior: dict, current: dict, validation: dict,
     if validation["mathematical_consistency"]["conflict_count"]:
         raise ValueError("Post-correction replay contains a mathematical contradiction")
     open_rows = [row for row in current["exceptions"] if row.get("status") == "open"]
-    if any(row["category"] != "post_correction_source_decision" for row in open_rows):
+    if any(row["category"] not in {"post_correction_source_decision", "post_correction_history_conflict"} for row in open_rows):
         raise ValueError("Post-correction replay still contains a conversion or validation defect")
     return {"applied_before_and_after": applied_count, "remaining_source_decisions": len(open_rows),
+            "history_decisions": sum(row["category"] == "post_correction_history_conflict" for row in open_rows),
             "computed_total": current["totals"]["computed"]}
 
 
 def revalidate_marking(job_id: str, db=None, *, guideline: bool = False, admission: bool = False,
-                       reference: bool = False, prepare_review: bool = False, post_correction: bool = False) -> int:
+                       reference: bool = False, prepare_review: bool = False, post_correction: bool = False,
+                       reconcile_history: bool = False) -> int:
     from .cli import BUCKET, PHASE85_SOURCE_SHA256, run_job, utc_now
     from .ingestion import validate_source_path
     if job_id!=PILOT_JOB:raise ValueError("Only the authorised marking pilot is eligible")
@@ -213,11 +216,14 @@ def revalidate_marking(job_id: str, db=None, *, guideline: bool = False, admissi
     run_id=os.environ["GITHUB_RUN_ID"];attempt=os.environ["GITHUB_RUN_ATTEMPT"]
     if not run_id.isdigit() or not attempt.isdigit():raise ValueError("Invalid hosted audit identity")
     job=db.get_job(job_id)
+    post_correction = post_correction or reconcile_history
     starting_stage = "phase7_review" if post_correction else "phase5_canonicalized"
     if job["status"]!="needs_review" or job["stage"]!=starting_stage or job.get("source_sha256")!=PHASE85_SOURCE_SHA256:
         raise ValueError("Pilot marking revalidation state differs")
     prefix=f"{job['user_id']}/{job_id}/internal"
-    if post_correction:
+    if reconcile_history:
+        revision, operation, version = "phase87a", "review_history_revalidation", "review-history-revalidation-v1"
+    elif post_correction:
         revision, operation, version = "phase87", "post_correction_revalidation", "post-correction-revalidation-v1"
     elif prepare_review:
         revision, operation, version = "phase86a", "review_preparation", "review-preparation-v1"
@@ -234,9 +240,12 @@ def revalidate_marking(job_id: str, db=None, *, guideline: bool = False, admissi
     rows={table:db._request_json("GET",f"/rest/v1/{table}?job_id=eq.{job_id}&select=*") for table in ["exceptions","job_events"]}
     rows["corrections"] = db._request_json("GET", correction_query)
     confirmed = [row for row in rows["corrections"] if row.get("confirmation_status") == "confirmed"]
+    expected_confirmed = 17 if reconcile_history else 12
+    expected_effective = 13 if reconcile_history else 12
     if post_correction:
         states = Counter(row.get("confirmation_status") for row in rows["corrections"])
-        if (job.get("attempt_count") != 11 or states != {"confirmed": 12, "rejected": 1}
+        if (job.get("attempt_count") != (14 if reconcile_history else 11)
+                or states != {"confirmed": expected_confirmed, "rejected": 1}
                 or not all(row.get("applied_at") for row in confirmed)
                 or any(row.get("status") in {"awaiting_reinterpretation", "awaiting_confirmation"} for row in rows["exceptions"])):
             raise ValueError("The authorised post-correction generation has changed")
@@ -297,6 +306,9 @@ def revalidate_marking(job_id: str, db=None, *, guideline: bool = False, admissi
             review_exceptions=rows["exceptions"] if prepare_review else None,
             corrections=confirmed if post_correction else None,
         )
+        if reconcile_history and (preview["remaining_source_decisions"] != 1 or preview["history_decisions"] != 1
+                                  or preview["applied_before_and_after"] != expected_effective):
+            raise ValueError("Cached preview did not isolate one correction-history decision")
         print("Reference read-only preview " + json.dumps(preview, sort_keys=True))
     elif admission:
         print("Admission read-only preview " + json.dumps(preview_admission(job, source, originals), sort_keys=True))
@@ -343,7 +355,8 @@ def revalidate_marking(job_id: str, db=None, *, guideline: bool = False, admissi
         current = db.download_json(BUCKET, f"{prefix}/canonical.json")
         overlay = current["audit"]["correction_overlay"]
         if any(overlay[key] != expected for key, expected in {
-            "confirmed_count": 12, "effective_count": 12, "applied_count": 12, "issue_count": 0,
+            "confirmed_count": expected_confirmed, "effective_count": expected_effective,
+            "applied_count": expected_effective, "issue_count": 0,
         }.items()):
             raise ValueError("Hosted correction overlay differs from the confirmed history")
         prepared = _verify_post_correction_replay(
@@ -383,10 +396,12 @@ def revalidate_marking(job_id: str, db=None, *, guideline: bool = False, admissi
 if __name__=="__main__":
     if len(sys.argv) not in {2, 3} or len(sys.argv) == 3 and sys.argv[2] not in {
         "--verify-guideline", "--replay-admission", "--replay-reference", "--prepare-review", "--post-correction",
+        "--reconcile-review-history",
     }:
         raise SystemExit("Expected the authorised pilot job ID")
     option = sys.argv[2] if len(sys.argv) == 3 else None
     raise SystemExit(revalidate_marking(sys.argv[1], guideline=option == "--verify-guideline",
                                        admission=option == "--replay-admission", reference=option == "--replay-reference",
                                        prepare_review=option == "--prepare-review",
-                                       post_correction=option == "--post-correction"))
+                                       post_correction=option == "--post-correction",
+                                       reconcile_history=option == "--reconcile-review-history"))

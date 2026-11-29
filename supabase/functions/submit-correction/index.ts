@@ -4,6 +4,7 @@ import { classifyVisualReviewUnit, ensureVisualEvidenceIds } from "../_shared/vi
 import { correctionPredecessorMatchesSource, validateSourceRestoration } from "../_shared/source-restoration.mjs";
 import { immutableSourceStateForQuestionOccurrence } from "../_shared/immutable-source-state.mjs";
 import { familyNumberingSelection, matchingNumberingMember, numberingConflict, numberingMembers, questionMatchesNumberingSource } from "../_shared/numbering-review.mjs";
+import { HISTORY_CATEGORY, HISTORY_OPERATION, buildHistoryResolution } from "../_shared/review-history.mjs";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const KINDS = new Set(["suggestion", "typed", "photo", "upload"]);
@@ -466,7 +467,23 @@ export default {
     let proposedPatch: Record<string, unknown> | null = null;
     let exceptionStatus = "awaiting_reinterpretation";
 
-    if (inputKind === "suggestion") {
+    if (exception.category === HISTORY_CATEGORY) {
+      if (inputKind !== "typed" || exception.status !== "open" || !Array.isArray(body.history_resolution)) {
+        return Response.json({ error: "review_history_choice_required" }, { status: 400 });
+      }
+      const members = exception.suggestions?.[0]?.members;
+      const structure = await loadStructure(ctx, job.user_id, jobId);
+      const { data: rows, error } = await ctx.supabaseAdmin.from("corrections")
+        .select("id,proposed_patch").eq("job_id", jobId).eq("confirmation_status", "confirmed");
+      if (error || !structure) return Response.json({ error: "review_history_unavailable" }, { status: 502 });
+      const selection = buildHistoryResolution(members, body.history_resolution, structure.questions ?? [], rows ?? []);
+      if (!selection) return Response.json({ error: "review_history_changed", message: "Resume review to get the current saved versions." }, { status: 409 });
+      proposedPatch = { schema_version: "1.0", operation: HISTORY_OPERATION, category: HISTORY_CATEGORY,
+        affected_id: exception.affected_id, members: selection, reinterpretation_method: "structured_review_history" };
+      typedText = "Choose the intended saved versions for the conflicting reviews.";
+      displayText = "Use the selected saved versions for " + selection.map(row => "Question " + row.target_id).join(" and ") + ".";
+      exceptionStatus = "awaiting_confirmation";
+    } else if (inputKind === "suggestion") {
       const suggestions = Array.isArray(exception.suggestions) ? exception.suggestions : [];
       const index = Number(body.suggestion_index);
       if (!Number.isInteger(index) || index < 0 || index >= suggestions.length) {

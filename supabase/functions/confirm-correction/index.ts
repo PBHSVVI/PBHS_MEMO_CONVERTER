@@ -1,12 +1,14 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { withSupabase } from "npm:@supabase/server@^1";
 import { matchingNumberingMember, numberingConflict, numberingMembers } from "../_shared/numbering-review.mjs";
+import { HISTORY_OPERATION, historyTargetsOverlap } from "../_shared/review-history.mjs";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function stagedTarget(patch: Record<string, unknown> | null): string | null {
   if (!patch) return null;
   const operation = String(patch.operation ?? "");
+  if (operation === HISTORY_OPERATION) return "review-history";
   if (operation === "resolve_mark_semantic_conflict") return `semantic:${String(patch.candidate_id ?? "")}`;
   if (operation === "resolve_question_allocation_pairing") {
     const ids = Array.isArray(patch.allocations) ? patch.allocations.map((item: any) => String(item?.question_id ?? "")).sort() : [];
@@ -152,7 +154,7 @@ export default {
       const conflict = (staged ?? []).some((item: any) => {
         if (String(item.id ?? "") === supersedes || replaced.has(item.id)) return false;
         const other = item.proposed_patch && typeof item.proposed_patch === "object" ? item.proposed_patch as Record<string, unknown> : {};
-        if (numberingConflict(patch, other)) return true;
+        if (numberingConflict(patch, other) || historyTargetsOverlap(patch, other)) return true;
         if (patch.numbering_correction_id === item.id && matchingNumberingMember(
           other, linkedSource, questionTarget, questionSourceIndex,
         )) return false;

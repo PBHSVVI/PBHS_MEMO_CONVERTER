@@ -15,6 +15,7 @@ from .structure import (
     source_line_hash,
 )
 from .phase7_5 import apply_phase7_5_patch
+from .review_history import HISTORY_CATEGORY, HISTORY_OPERATION, SOURCE_DECISION, competing_pair, occurrence, saved_version
 from .visual_evidence import (
     VISUAL_REVIEW_THRESHOLD,
     classify_visual_review_unit,
@@ -74,6 +75,7 @@ def effective_correction_history(
             ))
             explicit_successors[predecessor] = (successor, reason)
     newer: dict[tuple[str, str], str] = {}
+    restored: dict[tuple[str, int], str] = {}
     history: list[dict[str, Any]] = []
     effective: list[dict[str, Any]] = []
     for correction in reversed(ordered):
@@ -125,7 +127,8 @@ def effective_correction_history(
             ):
                 domain = f"visual_association:{patch.get('review_unit_id') or ''}"
         explicit = explicit_successors.get(correction_id)
-        successor = explicit[0] if explicit else (newer.get((target, domain)) if domain else None)
+        restoration = restored.get((target, patch.get("source_block_index"))) if domain == "item_content" else None
+        successor = explicit[0] if explicit else (newer.get((target, domain)) if domain else None) or restoration
         history.append({
             "correction_id": correction_id,
             "operation": operation,
@@ -133,11 +136,18 @@ def effective_correction_history(
             "domain": domain,
             "effective": successor is None,
             "superseded_by": successor,
-            "supersession_reason": explicit[1] if explicit else ("newer_confirmed_marking_decision" if successor else None),
+            "supersession_reason": explicit[1] if explicit else (
+                "teacher_reconciled_conflicting_reviews" if successor and successor == restoration
+                else "newer_confirmed_marking_decision" if successor else None
+            ),
         })
         if successor is not None:
             continue
         effective.append(correction)
+        if operation == HISTORY_OPERATION and category == HISTORY_CATEGORY:
+            for member in patch.get("members") or []:
+                if isinstance(member, dict) and isinstance(member.get("source_block_index"), int):
+                    restored.setdefault((str(member.get("target_id")), member["source_block_index"]), correction_id)
         if domain:
             newer[(target, domain)] = correction_id
             if domain == "mark_scheme":
@@ -805,6 +815,46 @@ def _apply_visual_evidence_association(
     }, None
 
 
+def _apply_history_resolution(structure, normalized, correction_id, patch, confirmed):
+    """Apply all selected, previously confirmed versions as one operation."""
+    members = patch.get("members")
+    if not isinstance(members, list) or not 1 <= len(members) <= 12:
+        return None, _issue("correction_history_invalid", None, "The saved review choices could not be read.")
+    trial = copy.deepcopy(structure)
+    applied = []
+    targets = set()
+    for member in members:
+        if not isinstance(member, dict):
+            return None, _issue("correction_history_invalid", None, "The saved review choices could not be read.")
+        target = member.get("target_id")
+        values = [q for q in trial["questions"] if occurrence(q) == {
+            key: member.get(key) for key in occurrence(q)
+        }]
+        earlier = confirmed.get(member.get("earlier_correction_id"), {})
+        later = confirmed.get(member.get("later_correction_id"), {})
+        selected = member.get("selected_correction_id")
+        previous_rows = {row.get("id"): row for row in (earlier, later) if row}
+        if (len(values) != 1 or target in targets or selected not in previous_rows
+                or not competing_pair(earlier, later, occurrence(values[0]))
+                or member.get("selected_version") != saved_version(previous_rows[selected])):
+            return None, _issue("correction_history_invalid", target, "The selected review versions no longer match the saved history.")
+        chosen = previous_rows[selected]["proposed_patch"]
+        item, issue, _ = apply_phase7_5_patch(
+            trial, normalized, correction_id=correction_id, category=SOURCE_DECISION,
+            affected_id=target, operation="replace_item_content", patch=chosen,
+        )
+        if not item or issue:
+            return None, issue or _issue("correction_history_invalid", target, "The saved review choice could not be applied.")
+        current = next(q for q in trial["questions"] if occurrence(q) == occurrence(values[0]))
+        current["post_correction_history_resolution"] = {"correction_id": correction_id, "selected_correction_id": selected}
+        applied.append({"target_id": target, "selected_correction_id": selected})
+        targets.add(target)
+    structure.clear()
+    structure.update(trial)
+    return {"correction_id": correction_id, "operation": HISTORY_OPERATION, "category": HISTORY_CATEGORY,
+            "members": applied}, None
+
+
 def apply_confirmed_corrections(
     structure: dict[str, Any],
     normalized: dict[str, Any],
@@ -817,6 +867,7 @@ def apply_confirmed_corrections(
     issues: list[dict[str, Any]] = []
 
     effective, history = effective_correction_history(corrections)
+    confirmed = {row["id"]: row for row in corrections if row.get("confirmation_status") == "confirmed"}
     for correction in effective:
         correction_id = str(correction.get("id") or "")
         patch = correction.get("proposed_patch")
@@ -836,7 +887,9 @@ def apply_confirmed_corrections(
 
         applied_item = None
         issue = None
-        if operation == "rename_question_family":
+        if operation == HISTORY_OPERATION and category == HISTORY_CATEGORY:
+            applied_item, issue = _apply_history_resolution(result, normalized, correction_id, patch, confirmed)
+        elif operation == "rename_question_family":
             applied_item, issue = _rename_question_family(result, normalized, correction_id, patch)
         elif operation == "replace_item_content" and patch.get("numbering_correction_id"):
             locator = patch.get("source_locator") or {}
