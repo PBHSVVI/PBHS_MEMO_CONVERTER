@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 
+import pymupdf
 import pytest
 
 from engine.src.memo_engine import coordinate_revalidation as replay
@@ -99,6 +100,66 @@ def test_groq_and_cloudflare_keep_existing_pixel_coordinate_semantics():
         result=ve.validate_visual_response(p,region())['evidence'][0]
         assert result['source_page_bbox']==[80,200,430,250]
         assert 'provider_bbox' not in result
+
+
+def test_full_pages_blank_pages_and_crops_keep_their_render_geometry_on_replay():
+    with pymupdf.open() as document:
+        scanned = document.new_page(width=300.5, height=410.5)
+        scanned.draw_line((10, 30), (150, 80))
+        document.new_page(width=300, height=420)  # No observations to map.
+        anchored = document.new_page(width=300, height=410)
+        anchored.insert_text((20, 85), "1.1 Calculate the answer.")
+        source = document.tobytes()
+    normalized = {
+        "job_id": "synthetic-coordinate-recovery",
+        "source": {"sha256": hashlib.sha256(source).hexdigest()},
+        "content": {"kind": "pdf", "pages": [
+            {"page": page, "visual_inspection_required": True} for page in range(1, 4)
+        ]},
+    }
+    full, blank, crop = ve._render_regions(source, normalized)
+    for whole_page in (full, blank):
+        assert whole_page["bbox"] is None and whole_page["owned_bbox"] is None
+        assert whole_page["render_bbox"] == whole_page["page_bbox"]
+    assert crop["render_bbox"] == crop["bbox"] and crop["render_bbox"] != crop["page_bbox"]
+
+    calls = []
+
+    def runner(reg, _model):
+        calls.append(reg["page"])
+        raw = {**payload([0, 0, 1, 1]), "page": reg["page"]}
+        if reg["page"] == 2:
+            raw.update(visual_content_present=False, evidence=[])
+        converted = openai_crop_pixels(raw, reg["pixel_width"], reg["pixel_height"])
+        return {**converted, "provider": "openai", "model": "gpt-6-luna"}
+
+    first, _ = ve.extract_visual_evidence(source, normalized, runner=runner)
+    assert calls == [1, 2, 3] and first["summary"]["success_count"] == 3
+    page_one = next(row for row in first["evidence"] if row["page"] == 1)
+    assert page_one["source_page_bbox"] == full["page_bbox"]
+    assert page_one["association_status"] == "unanchored" and page_one["owned_question_ref"] is None
+    assert len(first["coordinate_responses"]) == 3
+
+    def no_inference(*_args):
+        pytest.fail("A compatible saved crop should not trigger another inference")
+
+    second, _ = ve.extract_visual_evidence(source, normalized, runner=no_inference, checkpoint_record=first)
+    assert second["summary"]["reused_success_count"] == 3
+    assert second["summary"]["vision_calls"] == 0
+    assert second["coordinate_responses"] == first["coordinate_responses"]
+
+
+@pytest.mark.parametrize("invalid_geometry", [
+    {"render_bbox": None}, {"render_bbox": [0, 0, 601, 800]},
+    {"render_bbox": [0, 0, 600, float("inf")]}, {"pixel_width": None},
+    {"page_bbox": None}, {"render_bbox": [0, 0, "600", 800]},
+])
+def test_declared_coordinate_replay_rejects_bad_render_geometry(invalid_geometry):
+    reg = {**region(), **invalid_geometry}
+    fixed = openai_crop_pixels(payload(), 1000, 400)
+    with pytest.raises(ve.VisualEvidenceError) as invalid:
+        ve.validate_visual_response({**fixed, "provider": "openai"}, reg)
+    assert invalid.value.code == "VISUAL_COORDINATES_INVALID"
 
 
 def test_mixed_checkpoint_replay_preserves_original_runs_and_free_provider_evidence(monkeypatch):

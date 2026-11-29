@@ -136,6 +136,7 @@ def reconcile_ledger(db: SupabaseRest) -> dict[str, Any]:
     stages = {}
     count = uncertain = total_priced = total_upper = 0
     legacy_count = legacy_worker_count = legacy_upper = trial_count = trial_priced = 0
+    trial_successes = trial_input_tokens = trial_output_tokens = 0
     for name, reservation in records.items():
         if not name.endswith("-reservation.json"):
             if name.replace("-receipt", "-reservation") not in records:
@@ -169,6 +170,9 @@ def reconcile_ledger(db: SupabaseRest) -> dict[str, Any]:
         if trial_slot:
             trial_count += 1
             trial_priced += priced or 0
+            trial_successes += receipt.get("status") == "success"
+            trial_input_tokens += usage.get("input_tokens") or 0
+            trial_output_tokens += usage.get("output_tokens") or 0
         else:
             legacy_count += 1
             legacy_worker_count += slot >= 2
@@ -177,6 +181,8 @@ def reconcile_ledger(db: SupabaseRest) -> dict[str, Any]:
             "accounted_upper_nusd": total_upper,
             "available_worker_slots": SLOT_COUNT - 2 - legacy_worker_count,
             "trial_reservations": trial_count, "trial_priced_nusd": trial_priced,
+            "trial_provider_successes": trial_successes,
+            "trial_input_tokens": trial_input_tokens, "trial_output_tokens": trial_output_tokens,
             "available_trial_slots": TRIAL_SLOT_COUNT - trial_count,
             "supervised_worst_case_nusd": legacy_upper + (SLOT_COUNT - legacy_count) * SLOT_CEILING_NUSD
             + TRIAL_SLOT_COUNT * TRIAL_SLOT_CEILING_NUSD,

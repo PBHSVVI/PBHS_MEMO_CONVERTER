@@ -308,7 +308,8 @@ class OpenAIInterpreter:
         try:
             result = self._respond(stage="semantic", prompt=prompt, schema=_result_schema(candidates))
         except ProviderError as error:
-            if (self.ledger.synthetic or error.category == "content_request"
+            if (self.ledger.synthetic or self.ledger.bound_trial_job_id is not None
+                    or error.category == "content_request"
                     or self.env.get("GROQ_PLAN_MODE") != "free_only"
                     or self.env.get("GROQ_ZERO_COST_CONFIRMED") != "true"):
                 # Unresolved content goes through the normal teacher review gates.

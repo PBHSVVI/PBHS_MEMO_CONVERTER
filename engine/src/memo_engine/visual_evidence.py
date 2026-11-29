@@ -332,6 +332,7 @@ def _render_regions(source_bytes: bytes, normalized: dict[str, Any]) -> list[dic
         for page_meta in flagged:
             page_number = int(page_meta["page"])
             page = document.load_page(page_number - 1)
+            page_bounds = [float(value) for value in page.rect]
             page_regions = _question_regions(page)
             if not page_regions:
                 page_regions = [{"question_refs": [], "bbox": None}]
@@ -350,7 +351,9 @@ def _render_regions(source_bytes: bytes, normalized: dict[str, Any]) -> list[dic
                     "page": page_number,
                     "question_refs": region["question_refs"],
                     "bbox": region["bbox"],
-                    "render_bbox": region["bbox"],
+                    # The clip can be absent while the raster still has a
+                    # full-page transform. Page bounds do not confer ownership.
+                    "render_bbox": region["bbox"] if clip is not None else page_bounds,
                     "owned_bbox": region.get("owned_bbox"),
                     "render_scale": 2.0,
                     "asset_path": asset_path,
@@ -358,7 +361,7 @@ def _render_regions(source_bytes: bytes, normalized: dict[str, Any]) -> list[dic
                     "mime_type": "image/png",
                     "printed_text": page_meta.get("digital_text", ""),
                     "region_index": region_index,
-                    "page_bbox": [0.0, 0.0, float(page.rect.width), float(page.rect.height)],
+                    "page_bbox": page_bounds,
                     "pixel_width": int(pixmap.width),
                     "pixel_height": int(pixmap.height),
                 })
@@ -891,14 +894,23 @@ def validate_visual_response(payload: Any, region: dict[str, Any]) -> dict[str, 
                 raise ValueError("Missing declared coordinate provenance")
             envelope = {k: payload[k] for k in required | {"coordinate_provenance"}}
             width, height = provenance["pixel_width"], provenance["pixel_height"]
-            if region.get("pixel_width", width) != width or region.get("pixel_height", height) != height:
+            dims = region.get("pixel_width"), region.get("pixel_height")
+            if any(type(dimension) is not int for dimension in dims) or dims != (width, height):
                 raise ValueError("Crop geometry differs from provider input")
             openai_crop_pixels(envelope, width, height)
-            bounds = region.get("render_bbox")
-            if (not isinstance(bounds, list) or len(bounds) != 4
-                    or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+            if any(
+                not isinstance(box, list) or any(type(value) not in (int, float) for value in box)
+                for box in (region.get("render_bbox"), region.get("page_bbox"))
+            ):
+                raise ValueError("Missing or invalid crop-to-page geometry")
+            bounds = _finite_bbox(region.get("render_bbox"))
+            if bounds is None:
                 raise ValueError("Missing crop-to-page geometry")
+            page_bounds = _finite_bbox(region.get("page_bbox"))
+            if page_bounds is None or not _bbox_inside(bounds, page_bounds):
+                raise ValueError("Render bounds are outside the source page")
             region = {**region, "coordinate_contract": OPENAI_COORDINATE_CONTRACT,
+                      "render_bbox": bounds,
                       "pixel_width": width, "pixel_height": height}
         except (ValueError, KeyError, TypeError) as error:
             raise VisualEvidenceError("VISUAL_COORDINATES_INVALID", "The declared visual coordinate contract is invalid.") from error

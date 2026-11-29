@@ -10,9 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from engine.src.memo_engine import cli, luna_trial
+from engine.src.memo_engine import cli, luna_trial, openai_adapter
 from engine.src.memo_engine.ai_router import ProviderError
-from engine.src.memo_engine.luna_trial import AUTHORIZATION_ENV, BINDING_PATH, LunaTrial, LunaTrialFailure
+from engine.src.memo_engine.luna_trial import (
+    AUTHORIZATION_ENV, BINDING_PATH, LunaTrial, LunaTrialFailure, archive_previous_visual_attempt,
+)
 from engine.src.memo_engine.openai_credit import (
     LEDGER, PBHS_URL, PILOT_JOB, CreditLedger, reconcile_ledger, require_trial_capacity,
 )
@@ -227,3 +229,44 @@ def test_worker_uses_only_luna_and_separates_provider_failure_from_teacher_revie
     assert db.current["status"] == "failed_retryable" and db.current["stage"] == "luna_provider_failed"
     assert any(kind == "worker_failed" and payload["diagnostics"]["trial_stage"] == "semantic"
                for kind, payload in db.events)
+
+
+def test_real_trial_interpreter_blocks_the_legacy_semantic_fallback(monkeypatch):
+    worker = openai_adapter.OpenAIInterpreter(
+        CreditLedger(PrivateStorage(), bound_trial_job_id=JOB),
+        {"MEMO_LUNA_BOUND_JOB": JOB, "OPENAI_API_KEY": "synthetic-only",
+         "MEMO_OPENAI_ORGANIZATION": "org_test", "MEMO_OPENAI_PROJECT": "proj_test",
+         "MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED": "true",
+         "MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED": "true", "SUPABASE_URL": PBHS_URL,
+         "GROQ_PLAN_MODE": "free_only", "GROQ_ZERO_COST_CONFIRMED": "true"},
+        job_id=JOB,
+    )
+
+    def provider_failure(**_kwargs):
+        raise ProviderError("OPENAI_RATE_LIMITED", "Synthetic provider failure.")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("Groq cannot be called for the bound trial")
+
+    monkeypatch.setattr(worker, "_respond", provider_failure)
+    monkeypatch.setattr(openai_adapter, "classify", forbidden)
+    with pytest.raises(ProviderError) as failure:
+        worker.semantic([{"candidate_id": "example"}])
+    assert failure.value.code == "OPENAI_RATE_LIMITED"
+
+
+def test_retry_archives_exact_bytes_before_the_previous_visual_attempt_is_replaced():
+    store = PrivateStorage()
+    store.download_object = store.download_json
+    store.upload_object = lambda bucket, path, data, **kwargs: store.upload_json(
+        bucket, path, data, upsert=kwargs["upsert"],
+    )
+    prefix = f"{OWNER}/{JOB}/internal"
+    originals = {name: name.encode() for name in (
+        "ingestion.json", "normalized.json", "visual/evidence.json", "visual/evidence.checkpoint.json",
+    )}
+    store.files.update({f"{prefix}/{name}": data for name, data in originals.items()})
+    archive_previous_visual_attempt(store, job(attempt_count=2))
+    archive_previous_visual_attempt(store, job(attempt_count=2))
+    for name, data in originals.items():
+        assert store.files[f"{prefix}/{name}"] == store.files[f"{prefix}/revisions/luna-before-attempt-2/{name}"] == data

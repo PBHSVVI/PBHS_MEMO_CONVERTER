@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.error
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -85,12 +86,15 @@ class LunaTrial:
             return False
         return _utc_time(job["created_at"]) >= self.not_before
 
-    def bind(self, db: SupabaseRest, job: dict[str, Any], digest: str, *, now: datetime) -> None:
+    def require_source(self, db: SupabaseRest, job: dict[str, Any], digest: str, *, now: datetime) -> None:
         self.require_active(now)
         if (db.base != PBHS_URL or not self.candidate(job) or not self.matches_filing(job)
                 or job.get("source_filename") != self.source_name or digest != self.source_sha256):
             raise LunaTrialFailure("LUNA_TRIAL_SOURCE_MISMATCH",
                                    "The owner, filing details or uploaded PDF do not match the authorised trial.")
+
+    def bind(self, db: SupabaseRest, job: dict[str, Any], digest: str, *, now: datetime) -> None:
+        self.require_source(db, job, digest, now=now)
         binding = {"job_id": job["id"], "owner_id": self.owner_id, "source_sha256": digest}
         try:
             db.upload_json(BUCKET, BINDING_PATH, binding, upsert=False)
@@ -107,6 +111,34 @@ class LunaTrial:
                                        "A different job already holds the single trial authorisation.") from None
             raise LunaTrialFailure("LUNA_TRIAL_BINDING_UNAVAILABLE",
                                    "The private trial binding could not be recorded.") from None
+
+
+def archive_previous_visual_attempt(db: SupabaseRest, job: dict[str, Any]) -> None:
+    attempt = int(job.get("attempt_count") or 0)
+    if attempt < 2:
+        return
+    prefix = f"{job['user_id']}/{job['id']}/internal"
+    archive = f"{prefix}/revisions/luna-before-attempt-{attempt}"
+    try:
+        for name in ("ingestion.json", "normalized.json", "visual/evidence.json", "visual/evidence.checkpoint.json"):
+            try:
+                original = db.download_object(BUCKET, f"{prefix}/{name}")
+            except Exception as error:
+                cause = error.__cause__
+                if isinstance(cause, urllib.error.HTTPError) and (
+                    cause.code == 404 or (cause.code == 400 and "not found" in str(error).lower())
+                ):
+                    continue  # An earlier failure may have preceded this artifact.
+                raise
+            destination = f"{archive}/{name}"
+            try:
+                db.upload_object(BUCKET, destination, original, content_type="application/json", upsert=False)
+            except Exception as error:
+                if not storage_conflict(error) or db.download_object(BUCKET, destination) != original:
+                    raise
+    except Exception:
+        raise LunaTrialFailure("LUNA_TRIAL_ARCHIVE_UNAVAILABLE",
+                               "The previous visual attempt could not be preserved.") from None
 
 
 def select_trial(job: dict[str, Any], payload: str) -> bool:

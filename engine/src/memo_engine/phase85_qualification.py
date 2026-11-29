@@ -7,12 +7,15 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from uuid import UUID
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .ai_router import ProviderError
 from .http import SupabaseRest
+from .ingestion import validate_source_path
 from .luna_trial import AUTHORIZATION_ENV, BINDING_PATH, LunaTrial, LunaTrialFailure
 from .openai_adapter import OpenAIInterpreter, check_model_access
 from .openai_credit import BUCKET, CreditLedger, credit_eligible, require_trial_capacity
@@ -20,7 +23,10 @@ from .provider_fabric import (
     PRIVACY_SYNTHETIC_TEST, TASK_VISUAL_INTERPRETATION, ProviderTaskRequest,
     default_provider_registry, provider_ineligibility_reason,
 )
-from .visual_evidence import _vision_schema, spatial_visual_groups, validate_visual_response, visual_system_prompt
+from .visual_evidence import (
+    _render_regions, _vision_schema, spatial_visual_groups, validate_visual_response,
+    visual_checkpoint_is_compatible, visual_system_prompt,
+)
 
 
 def _synthetic_crop() -> bytes:
@@ -90,13 +96,72 @@ def qualify() -> dict:
     }
 
 
+def inspect_trial_recovery(db: SupabaseRest, trial: LunaTrial) -> dict:
+    """Inspect the bound failure privately, returning only coverage and geometry."""
+    binding = db.download_json(BUCKET, BINDING_PATH)
+    job_id = str(UUID(binding["job_id"]))
+    job = db.get_job(job_id)
+    trial.require_source(db, job, job.get("source_sha256"), now=datetime.now(UTC))
+    if (binding != {"job_id": job_id, "owner_id": trial.owner_id, "source_sha256": trial.source_sha256}
+            or (job["status"], job["stage"], job["error_code"])
+            != ("failed_retryable", "luna_provider_failed", "VISUAL_COORDINATES_INVALID")):
+        raise ValueError("The bound job is outside the expected recovery state")
+    corrections = db._request_json("GET", f"/rest/v1/corrections?job_id=eq.{job_id}&select=id&limit=1")
+    if corrections != []:
+        raise ValueError("The supervised trial already has a teacher correction")
+    source = db.download_object(BUCKET, validate_source_path(job))
+    if hashlib.sha256(source).hexdigest() != trial.source_sha256:
+        raise ValueError("The original source digest differs")
+    job_prefix = f"{trial.owner_id}/{job_id}"
+    normalized = db.download_json(BUCKET, f"{job_prefix}/internal/normalized.json")
+    saved, checkpoint = (
+        db.download_json(BUCKET, f"{job_prefix}/internal/visual/{name}")
+        for name in ("evidence.json", "evidence.checkpoint.json")
+    )
+    if any(
+        record.get("job_id") != job_id or not visual_checkpoint_is_compatible(record, trial.source_sha256)
+        for record in (saved, checkpoint)
+    ):
+        raise ValueError("The saved visual generation is outside the approved source scope")
+    regions = {row["asset_path"]: row for row in _render_regions(source, normalized)}
+    assets = {row["path"]: row for row in saved["assets"]}
+    if not assets or assets.keys() != regions.keys():
+        raise ValueError("The rendered region inventory differs")
+
+    def verify_crop(ref: str) -> None:
+        region, old = regions[ref], assets[ref]
+        blob = db.download_object(BUCKET, f"{job_prefix}/{ref}")
+        if (hashlib.sha256(blob).hexdigest() != old["sha256"]
+                or hashlib.sha256(region["image_bytes"]).hexdigest() != old["sha256"]
+                or any(old[key] != region[key] for key in ("page_bbox", "pixel_width", "pixel_height"))):
+            raise ValueError("A rendered region differs from the retained original")
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        list(workers.map(verify_crop, regions))
+    if any(row.get("provider") != "openai" for row in saved.get("provider_attempts", [])
+           if row.get("status") in {"success", "failed"}):
+        raise ValueError("An unexpected provider appeared in the trial")
+    failure, = [row for row in saved["runs"] if row.get("error_code") == job["error_code"]]
+    first = assets[failure["rendered_asset_ref"]]
+    return {
+        "verified_rasters": len(assets),
+        "failed_page": failure["page"],
+        "saved_failed_render_bbox": first["render_bbox"],
+        "corrected_failed_render_bbox": regions[first["path"]]["render_bbox"],
+        "pixel_dimensions": [first["pixel_width"], first["pixel_height"]],
+        "saved_successful_checkpoints": sum(row.get("success") is True for row in checkpoint["runs"]),
+        "saved_provider_responses": len(checkpoint.get("coordinate_responses") or []),
+        "fallback_attempts": 0,
+    }
+
+
 def main() -> int:
     try:
         check_model_access(os.environ)
         print("Luna catalogue access verified. Metadata check used zero inference calls.")
         if sys.argv[1:] == ["--synthetic"]:
             print(json.dumps(qualify(), sort_keys=True))
-        if sys.argv[1:] == ["--trial-access"]:
+        if sys.argv[1:] in (["--trial-access"], ["--trial-recovery"]):
             trial = LunaTrial.parse(os.environ.get(AUTHORIZATION_ENV, ""))
             trial.require_active(datetime.now(UTC))
             if (not credit_eligible(os.environ)
@@ -104,6 +169,11 @@ def main() -> int:
                     or os.environ.get("MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED") != "true"):
                 raise LunaTrialFailure("LUNA_TRIAL_ROUTE_BLOCKED", "The approved production Luna policy is unavailable.")
             db = SupabaseRest()
+            if sys.argv[1:] == ["--trial-recovery"]:
+                capacity = require_trial_capacity(db)
+                print("Luna trial recovery inspection " + json.dumps(inspect_trial_recovery(db, trial), sort_keys=True))
+                print("Luna trial ledger " + json.dumps(capacity, sort_keys=True))
+                return 0
             capacity = require_trial_capacity(db, unstarted=True)
             entries = db._request_json("POST", f"/storage/v1/object/list/{BUCKET}", body={
                 "prefix": BINDING_PATH.rsplit("/", 1)[0], "limit": 100, "offset": 0,

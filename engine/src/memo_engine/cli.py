@@ -21,7 +21,7 @@ from .provider_fabric import (
 from .http import SupabaseRest
 from .openai_adapter import OpenAIInterpreter
 from .openai_credit import CreditLedger, MODEL as LUNA_MODEL
-from .luna_trial import AUTHORIZATION_ENV, LunaTrial, LunaTrialFailure, strict_stage
+from .luna_trial import AUTHORIZATION_ENV, LunaTrial, LunaTrialFailure, archive_previous_visual_attempt, strict_stage
 from .ingestion import IngestionError, ingest_bytes, validate_source_path
 from .normalization import NormalizationError, normalize_source
 from .semantic import build_semantic_plan, interpret_semantics
@@ -301,11 +301,12 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
 
         ingestion = ingest_bytes(job, source_bytes)
         ingestion_path = f"{job['user_id']}/{job['id']}/internal/ingestion.json"
-        db.upload_json(BUCKET, ingestion_path, ingestion)
-
+        if not trial:
+            db.upload_json(BUCKET, ingestion_path, ingestion)
         source = ingestion["source"]
         if trial:
             trial.bind(db, job, source["sha256"], now=dt.datetime.now(dt.UTC))
+            archive_previous_visual_attempt(db, job)
             trial_env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id,
                          "MEMO_VISUAL_PROVIDER_ORDER": "openai", "MEMO_APPROVED_PROVIDERS": "openai"}
             openai = strict_stage(
@@ -315,6 +316,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             db.add_event(job, "luna_trial_route_bound", "ingestion", {
                 "model": LUNA_MODEL, "provider": "openai", "fallback_enabled": False,
             })
+            db.upload_json(BUCKET, ingestion_path, ingestion)
         elif openai and (len(source_bytes) != 1_007_519 or source["sha256"] != PHASE85_SOURCE_SHA256):
             raise IngestionError("OPENAI_SOURCE_IDENTITY_MISMATCH", "The verified pilot source changed. Conversion paused before interpretation.")
         marking_interpreter = openai.marking if openai else None
