@@ -10,7 +10,7 @@ import pytest
 
 from engine.scripts.generate_completion_smoke_fixture import build_fixture_bytes, generate_fixture
 from engine.src.memo_engine import renderer
-from engine.src.memo_engine.canonical import build_canonical_memo
+from engine.src.memo_engine.canonical import build_canonical_memo, validate_canonical
 from engine.src.memo_engine.ingestion import DOCX_MIME, ingest_bytes
 from engine.src.memo_engine.normalization import normalize_source
 from engine.src.memo_engine.renderer import render_docx, render_outputs
@@ -133,6 +133,22 @@ def test_fixture_reaches_render_ready_without_review():
     fields = canonical["audit"]["metadata_resolution"]["fields"]
     for field in ("subject", "paper", "exam_type", "year", "grade_label", "duration_minutes"):
         assert fields[field]["selected_provenance"] == "source"
+
+
+def test_source_backed_award_requires_all_linked_working():
+    _, _, _, _, canonical, _, _ = _pipeline(build_fixture_bytes())
+    item = canonical["questions"][0]["items"][0]
+    alternative = item["alternatives"][0]
+    mark = alternative["marking_points"][0]
+    block = next(block for block in alternative["blocks"] if block["block_id"] in mark["applies_to_block_ids"])
+    block["visual_evidence_ids"] = ["first-observation"]
+    mark["marking_provenance"] = {
+        "origin": "constructed_verified", "verification_id": "fixture",
+        "solution_evidence_ids": ["first-observation", "second-observation"],
+    }
+    assert "mark_evidence_incomplete" in validate_canonical(canonical)["error_codes"]
+    block["visual_evidence_ids"].append("second-observation")
+    assert validate_canonical(canonical)["passed"]
 
 
 def test_fixture_docx_render_preflight_passes(tmp_path):

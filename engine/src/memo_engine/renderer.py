@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
@@ -24,10 +25,13 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Mm, Pt
 from PIL import Image
 
+from .diagram_presentation import render_binary_tree
+from .presentation import decimal_comma, display_fractions, present_memo
+
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 
-RENDERER_VERSION = "phase6.0"
+RENDERER_VERSION = "phase9.2"
 RENDER_PROFILE = "PBHS_GDE_INTERNAL_V1"
 
 REQUIRED_GLYPHS = "∴≤≥≠±−×÷√∈∪∩∅∞∠⟂∥≅✓"
@@ -246,10 +250,16 @@ def _prepare_latex(latex: str) -> str:
     holders: list[str] = []
 
     def protect(match: re.Match[str]) -> str:
-        holders.append(match.group(0))
+        command = match.group(0)
+        # Pandoc maps \overline to a native top bar. Its \bar accent uses
+        # U+203E, which LibreOffice can render as an acute-looking glyph.
+        holders.append(r"\overline" if command == r"\bar" else command)
         return f"@@P{len(holders) - 1}@@"
 
     value = re.sub(r"\\text\{[^{}]*\}", protect, latex)
+    value = decimal_comma(display_fractions(value))
+    # The arithmetic checker already treats adjacent factorials as factors.
+    value = re.sub(r"(?<=\d)!\s*(?=\d+!)", r"!\\times ", value)
     value = re.sub(r"\\[A-Za-z]+", protect, value)
     functions = {"sin", "cos", "tan", "log", "ln", "lim", "max", "min"}
 
@@ -296,15 +306,35 @@ def _math_display_parts(block: dict[str, Any]) -> list[tuple[str, str]]:
     source = str(math.get("source_text") or "").strip()
     latex = str(math.get("canonical_latex") or "").strip()
 
+    if re.match(r"^∴\s*[A-Za-z]{3,}\b", source) and latex.startswith("∴"):
+        return [("text", source)]
+
+    final_implication = latex.rpartition(r"\therefore")
+    if final_implication[0] and r"\text{" in final_implication[2]:
+        conclusion = re.sub(r"\\text\{([A-Za-z ,.]+)\}", r"\1", final_implication[2]).strip()
+        if "=" in final_implication[0] and re.fullmatch(r"[A-Za-z ,.]+", conclusion) and len(conclusion.split()) >= 3:
+            return [("math", _prepare_latex(final_implication[0].strip())), ("text", "\n∴ " + conclusion)]
+
     # Long English reasons embedded inside a Word equation do not wrap safely
     # in a narrow memo column. Split only the explanatory parenthetical; the
     # mathematical expression itself remains native OMML.
-    m = re.match(r"^(.*?)(\s+\(([^()]*(?:[A-Za-z]{3,})[^()]*)\))\s*$", source)
+    m = re.match(r"^(.+?)\s+\(([^()]*(?:[A-Za-z]{3,})[^()]*)\)\s*$", source)
     if m and m.group(1).strip():
-        prefix_source = m.group(1).strip()
-        prefix_latex = latex.rsplit("(", 1)[0].strip()
+        explanation = m.group(2).strip()
+        # The canonical expression may already omit the source note. Only
+        # strip a LaTeX suffix if it is that same explanatory text.
+        suffix = re.search(
+            r"(?P<wrapper>\\text\{\s*)?(?:\\left\s*)?\((?P<note>[^()]*)\)(?(wrapper)\s*\})\s*$",
+            latex,
+        )
+        prefix_latex = latex
+        if suffix:
+            note = re.sub(r"\\text\{([^{}]*)\}", r"\1", suffix.group("note"))
+            note = re.sub(r"\\right\s*$", "", note)
+            if " ".join(note.split()) == " ".join(explanation.split()):
+                prefix_latex = latex[:suffix.start()].rstrip()
         if prefix_latex:
-            return [("math", _prepare_latex(prefix_latex)), ("text", " " + m.group(2).strip())]
+            return [("math", _prepare_latex(prefix_latex)), ("text", " (" + explanation + ")")]
 
     # Unit prose after a compact expression, e.g. n=3 years 2 months.
     m = re.match(
@@ -579,12 +609,45 @@ def _asset_bytes(
     return result
 
 
+def _figure_display_crop(image: Image.Image, figure: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    """Trim margins around verified spatial evidence in the display copy."""
+    if figure.get("preservation_method") != "source_crop" or not figure.get("visual_evidence_ids"):
+        return None
+    bounds, owned, evidence = (figure.get(key) for key in ("crop_bounds", "owned_bbox", "evidence_bbox_union"))
+    if not all(
+        isinstance(box, (list, tuple)) and len(box) == 4
+        and all(isinstance(value, (int, float)) and math.isfinite(value) for value in box)
+        and box[0] < box[2] and box[1] < box[3] for box in (bounds, owned, evidence)
+    ):
+        return None
+    # Incomplete or conflicting ownership evidence cannot justify clipping.
+    if not all(
+        box[0] <= evidence[0] < evidence[2] <= box[2]
+        and box[1] <= evidence[1] < evidence[3] <= box[3] for box in (bounds, owned)
+    ):
+        return None
+    x0, y0, x1, y1 = bounds
+    scale_x, scale_y = image.width / (x1 - x0), image.height / (y1 - y0)
+    padding = 8
+    left = max(x0, owned[0], evidence[0] - padding)
+    top = max(y0, owned[1], evidence[1] - padding)
+    right = min(x1, owned[2], evidence[2] + padding)
+    bottom = min(y1, owned[3], evidence[3] + padding)
+    return (math.floor((left - x0) * scale_x), math.floor((top - y0) * scale_y),
+            min(image.width, math.ceil((right - x0) * scale_x)),
+            min(image.height, math.ceil((bottom - y0) * scale_y)))
+
+
 def _add_figure(paragraph, block: dict[str, Any], assets: dict[str, tuple[bytes, str]]) -> None:
-    asset_id = (block.get("figure") or {}).get("asset_id")
+    figure = block.get("figure") or {}
+    asset_id = figure.get("asset_id")
     blob = assets.get(str(asset_id))
     if blob is None:
         raise RenderingError("RENDER_ASSET_MISSING", "A canonical figure asset could not be resolved during rendering.")
     data, mime = blob
+    tree = figure.get("binary_probability_tree")
+    if tree:
+        data, mime = render_binary_tree(tree), "image/png"
     suffix = ".png"
     if "jpeg" in mime:
         suffix = ".jpg"
@@ -596,10 +659,18 @@ def _add_figure(paragraph, block: dict[str, Any], assets: dict[str, tuple[bytes,
         run = paragraph.add_run()
         width_inches = 3.35
         height_inches: float | None = None
+        crop = {}
         try:
             with Image.open(io.BytesIO(data)) as image:
-                natural_width = max(0.25, float(image.width) / 150.0)
-                natural_height = max(0.25, float(image.height) / 150.0)
+                bounds = None if tree else _figure_display_crop(image, figure)
+                width, height = image.size
+                if bounds:
+                    left, top, right, bottom = bounds
+                    crop = {"l": left / width, "t": top / height,
+                            "r": 1 - right / width, "b": 1 - bottom / height}
+                    width, height = right - left, bottom - top
+                natural_width = max(0.25, width / 150)
+                natural_height = max(0.25, height / 150)
                 scale = min(1.0, 4.2 / natural_width, 4.5 / natural_height)
                 width_inches = natural_width * scale
                 height_inches = natural_height * scale
@@ -608,11 +679,19 @@ def _add_figure(paragraph, block: dict[str, Any], assets: dict[str, tuple[bytes,
         if height_inches is None:
             run.add_picture(temp_path, width=Inches(width_inches))
         else:
-            run.add_picture(
+            shape = run.add_picture(
                 temp_path,
                 width=Inches(width_inches),
                 height=Inches(height_inches),
             )
+            if crop:
+                # Office clips the displayed frame but retains the exact
+                # authenticated image inside the DOCX package.
+                fill = shape._inline.graphic.graphicData.pic.blipFill
+                rect = OxmlElement("a:srcRect")
+                fill.insert_element_before(rect, "a:stretch", "a:tile")
+                for edge, relative in crop.items():
+                    rect.set(edge, str(round(relative * 100000)))
     finally:
         try:
             os.unlink(temp_path)
@@ -658,10 +737,25 @@ def _render_block_group(cell, group: list[dict[str, Any]], bank, assets) -> None
 def _descriptor(mark: dict[str, Any]) -> str:
     value = str(mark.get("descriptor") or "").strip()
     mark_type = str(mark.get("type") or "")
-    if mark_type == "consistent_accuracy" and "(CA)" not in value.upper():
-        value = (value or "answer") + " (CA)"
-    if mark_type == "reason" and value and not value.lower().startswith("reason"):
-        value = "reason: " + value
+    provenance = mark.get("marking_provenance") or {}
+    confirmed = bool((mark.get("correction_origin") or {}).get("correction_id")) or (
+        provenance.get("origin") == "constructed_verified" and bool(provenance.get("verification_id"))
+    )
+    if confirmed:
+        value = re.sub(r"(?i)^proposed\s*:\s*", "", value)
+        value = re.sub(r"(?i)^correct (.+?) (?:answer|region entry)\s*[:,]\s*", r"\1 ", value)
+        value = re.sub(r"(?i)^correct (answer|result)\s*[:,]\s*", r"\1 ", value)
+        value = re.sub(r"(?i)^Identifies\s+", "Identify ", value)
+        value = re.sub(r"(?i)^(?:states that|explains that)\s+", "", value)
+        value = value[:1].upper() + value[1:]
+    if mark_type == "consistent_accuracy":
+        # Model values are examples of the evaluated step. Preserve any
+        # explicit dependency, condition or acceptable variant in the criterion.
+        numeric = re.fullmatch(r"(?i)(?:correct\s+)?(?:answer|result)\s*[:=]?\s+([\d.,]+%?)\.?(?:\s*\(CA\))?", value)
+        if numeric:
+            value = f"Correct follow-through (model result {numeric[1].rstrip('.')})"
+        if "(CA)" not in value.upper():
+            value = (value or "Answer") + " (CA)"
     return value or mark_type.replace("_", " ")
 
 
@@ -700,11 +794,18 @@ def _render_marks(cell, alternatives: list[dict[str, Any]]) -> None:
         for mark in alt.get("marking_points", []):
             p = cell.paragraphs[0] if first else cell.add_paragraph()
             first = False
-            _format_paragraph(p, after=0)
+            _format_paragraph(p, after=1, line=1.05)
+            indent = Inches(0.095 * min(int(mark.get("count") or 1), 3))
+            p.paragraph_format.left_indent = indent
+            p.paragraph_format.first_line_indent = -indent
             count = int(mark.get("count") or 0)
             tick = p.add_run("✓" * count)
             _set_font(tick, name="Segoe UI Symbol", size=9)
-            _add_text(p, " " + _descriptor(mark))
+            descriptor = _descriptor(mark)
+            _add_text(p, " " + descriptor)
+            for variant in mark.get("acceptable_variants", []):
+                if isinstance(variant, str) and variant.strip() and variant.strip() not in descriptor:
+                    _add_text(p, "\nAccept also " + variant.strip())
 
 
 def _render_working(
@@ -771,6 +872,7 @@ def _add_item_rows(table, item: dict[str, Any], bank, assets) -> None:
         _add_text(row.cells[0].paragraphs[0], str(item.get("number") or ""))
         _render_context(row.cells[1], context_blocks, bank, assets)
         _clear_cell(row.cells[2]); _clear_cell(row.cells[3])
+        _set_row_keep_next(row)
 
     if not children:
         row = table.add_row()
@@ -817,24 +919,23 @@ def _cover(document: Document, canonical: dict[str, Any], page_count: int | None
         if value
     )
 
+    assessment_date = " ".join(str(meta[field]) for field in ("assessment_month", "year") if meta.get(field))
     cover_lines = [
-        (meta.get("exam_type"), 13),
-        (str(meta["year"]) if meta.get("year") is not None else None, 13),
-        ("MARKING GUIDELINES", 13),
-        (subject_line or None, 13),
-        (meta.get("grade_label"), 11),
+        ("PRETORIA BOYS HIGH SCHOOL", 12),
+        ("MARKING GUIDELINES", 20),
+        (subject_line or None, 14),
+        (meta.get("grade_label"), 12),
+        (meta.get("exam_type"), 12),
+        (assessment_date, 11),
     ]
     for text, size in cover_lines:
         if not text:
             continue
         p = document.add_paragraph()
-        _format_paragraph(p, align=WD_ALIGN_PARAGRAPH.CENTER, after=2)
+        _format_paragraph(p, align=WD_ALIGN_PARAGRAPH.CENTER, before=6, after=4)
         _add_text(p, str(text).upper(), bold=True, size=size)
 
-    for _ in range(8):
-        document.add_paragraph()
-
-    p = document.add_paragraph(); _format_paragraph(p, after=1)
+    p = document.add_paragraph(); _format_paragraph(p, before=19, after=3)
     _add_text(p, f"MARKS: {marks}", bold=True, size=10)
     if duration is not None:
         p = document.add_paragraph(); _format_paragraph(p, after=1)
@@ -846,12 +947,13 @@ def _cover(document: Document, canonical: dict[str, Any], page_count: int | None
 
 def _notes(document: Document) -> None:
     document.add_page_break()
-    p = document.add_paragraph(); _format_paragraph(p, after=5)
-    _add_text(p, "NOTES:", bold=True, italic=True, size=10.5)
+    p = document.add_paragraph(); _format_paragraph(p, before=18, after=5, keep_next=True)
+    _add_text(p, "MARKING NOTES", bold=True, size=10.5)
     notes = [
         "If a candidate answered a question TWICE, mark the FIRST attempt.",
         "If a candidate crossed out an answer and did not redo the question, mark the crossed-out answer.",
-        "Consistent Accuracy (CA) applies to ALL aspects of the marking guideline.",
+        "Consistent Accuracy (CA) applies to ALL aspects of the marking guideline. "
+        "Award correct follow-through from the candidate's earlier result where applicable.",
         "It is UNACCEPTABLE to assume values or answers in order to complete a solution.",
         "(A) denotes an accuracy mark.",
     ]
@@ -869,6 +971,7 @@ def _question_table(document: Document, question: dict[str, Any], bank, assets, 
     _set_table_fixed(table, widths)
 
     heading = table.add_row()
+    heading._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
     _set_row_cant_split(heading)
     _set_row_keep_next(heading)
     merged = heading.cells[0].merge(heading.cells[1]).merge(heading.cells[2]).merge(heading.cells[3])
@@ -877,6 +980,18 @@ def _question_table(document: Document, question: dict[str, Any], bank, assets, 
     p = merged.paragraphs[0]
     _format_paragraph(p, keep_next=True)
     _add_text(p, str(question.get("heading") or f"QUESTION {question.get('number')}"), bold=True)
+
+    header = table.add_row()
+    header._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    _set_row_keep_next(header)
+    for cell, title in zip(header.cells, ("Item", "Working", "Marking criteria", "Marks"), strict=True):
+        _set_cell_borders(cell)
+        shade = OxmlElement("w:shd")
+        shade.set(qn("w:fill"), "EDEDED")
+        cell._tc.get_or_add_tcPr().append(shade)
+        p = cell.paragraphs[0]
+        _format_paragraph(p, align=WD_ALIGN_PARAGRAPH.CENTER if title == "Marks" else None)
+        _add_text(p, title, bold=True, size=8 if title == "Marks" else 9)
 
     question_context = question.get("context_blocks", [])
     if question_context:
@@ -898,6 +1013,8 @@ def _question_table(document: Document, question: dict[str, Any], bank, assets, 
     for cell in (left, subtotal.cells[3]):
         _set_cell_borders(cell); _set_cell_margins(cell)
     _clear_cell(left); _clear_cell(subtotal.cells[3])
+    p = left.paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    _add_text(p, "Subtotal", bold=True)
     p = subtotal.cells[3].paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     _add_text(p, f"[{int((question.get('subtotal') or {}).get('computed') or 0)}]", bold=True)
 
@@ -974,6 +1091,7 @@ def render_docx(
     if canonical.get("render_profile") != RENDER_PROFILE:
         raise RenderingError("RENDER_PROFILE_UNSUPPORTED", "The selected renderer profile is not supported by Phase 6.")
 
+    canonical = present_memo(canonical)
     bank = _pandoc_math_bank(canonical)
     assets = _asset_bytes(source_bytes, canonical, supplemental_assets)
 
@@ -1016,6 +1134,7 @@ def render_docx(
 
 
 def preflight_docx(path: str | Path, canonical: dict[str, Any]) -> dict[str, Any]:
+    canonical = present_memo(canonical)
     path = Path(path)
     issues: list[str] = []
     try:
@@ -1091,11 +1210,16 @@ def convert_docx_to_pdf(docx_path: str | Path, output_dir: str | Path) -> Path:
     env = dict(os.environ)
     with tempfile.TemporaryDirectory(prefix="pbhs-lo-") as profile:
         env["HOME"] = profile
+        if os.name == "nt":
+            # The console launcher can wait on the existing desktop instance.
+            libreoffice = str(Path(libreoffice).with_suffix(".exe"))
         result = subprocess.run(
             [
                 libreoffice,
                 "--headless",
-                f"-env:UserInstallation=file://{profile}/profile",
+                "--invisible",
+                "--norestore",
+                f"-env:UserInstallation={Path(profile).resolve().as_uri()}",
                 "--convert-to", "pdf",
                 "--outdir", str(output_dir),
                 str(docx_path),

@@ -10,12 +10,13 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from .geometry_validation import geometry_consistency_issues
+from .diagram_presentation import verified_binary_tree
 from .math_notation import (
     SUPPORTED_LATEX_COMMANDS, TEACHER_INTERVAL, normalize_teacher_math,
     normalize_visual_math, unsupported_latex_commands,
 )
 from .mathematical_consistency import check_canonical_mathematics
-from .metadata import MetadataValidationError, resolve_document_metadata
+from .metadata import MetadataValidationError, extract_assessment_month, resolve_document_metadata
 from .structure import MAJOR_QUESTION_BOUNDARY_RE, find_question_ids, parse_mark_points
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -969,6 +970,12 @@ def _content_segments(
         },
     } for group in spatial_groups)
     if visual_content:
+        for segment in visual_content:
+            figure = segment.get("figure")
+            if figure:
+                tree = verified_binary_tree(figure, qdata.get("visual_evidence") or [])
+                if tree:
+                    figure["binary_probability_tree"] = tree
         return sorted(visual_content, key=lambda segment: int(segment.get("evidence_order") or 0))
     return [
         segment for segment in classified_source
@@ -2589,6 +2596,24 @@ def validate_canonical(memo: dict[str, Any]) -> dict[str, Any]:
                                 ),
                             })
 
+                    proof = mark.get("marking_provenance") or mark.get("source_marking") or {}
+                    expected_evidence = set(proof.get("solution_evidence_ids") or [])
+                    if linked and expected_evidence:
+                        actual_evidence = {
+                            evidence_id
+                            for block in alt.get("blocks", [])
+                            if block["block_id"] in linked
+                            for evidence_id in (block.get("visual_evidence_ids") or
+                                                (block.get("figure") or {}).get("visual_evidence_ids") or [])
+                        }
+                        if not expected_evidence <= actual_evidence:
+                            issues.append({
+                                "level": "amber",
+                                "category": "mark_evidence_incomplete",
+                                "affected_id": item_number,
+                                "message": "Part of the working supporting this award is missing. Check the linked source evidence.",
+                            })
+
                     ca = mark.get("consistent_accuracy") or {}
                     enabled = bool(ca.get("enabled"))
                     if mark.get("type") == "consistent_accuracy" and not enabled:
@@ -3060,6 +3085,7 @@ def build_canonical_memo(
             "suggestions": [{"conflicting_fields": sorted(metadata["source_conflicts"])}],
         })
 
+    assessment_month = extract_assessment_month(all_text, metadata["effective"]["year"])
     memo: dict[str, Any] = {
         "schema_version": "1.0",
         "document_id": document_id,
@@ -3078,6 +3104,7 @@ def build_canonical_memo(
         "document_metadata": {
             "exam_type": metadata["effective"]["exam_type"],
             "year": metadata["effective"]["year"],
+            **({"assessment_month": assessment_month} if assessment_month else {}),
             "subject": metadata["effective"]["subject"],
             "paper": metadata["effective"]["paper"],
             "grade_label": metadata["effective"]["grade_label"],

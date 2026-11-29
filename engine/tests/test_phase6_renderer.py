@@ -274,6 +274,22 @@ class Phase6RendererTests(unittest.TestCase):
             [("math", "x=2"), ("text", " (correct answer)")],
         )
 
+    def test_source_only_note_keeps_the_complete_canonical_probability(self) -> None:
+        expression = r"P(A\cap B)=\frac{1}{52}"
+        for latex in (expression, expression + r"\text{ (Drawing the King of hearts)}",
+                      expression + r"\left(\text{Drawing the King of hearts}\right)"):
+            with self.subTest(latex=latex):
+                self.assertEqual(
+                    _math_display_parts({"math": {
+                        "source_text": "P(A ∩ B) = 1/52 (Drawing the King of hearts)",
+                        "canonical_latex": latex,
+                    }}),
+                    [("math", expression), ("text", " (Drawing the King of hearts)")],
+                )
+
+    def test_mean_uses_a_native_overline(self) -> None:
+        self.assertEqual(_prepare_latex(r"\bar{x}=35{,}9"), r"\overline{x}=35{,}9")
+
     def test_q7_2_trigonometric_parentheses_remain_native_math(self) -> None:
         cases = [
             (

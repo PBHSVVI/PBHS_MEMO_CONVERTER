@@ -44,6 +44,26 @@ controlled LibreOffice engine.
   proportionally.
 - Page-count extent is populated by a two-pass pagination cycle and must stabilize.
 
+## Phase 9.2 presentation
+
+The renderer uses a temporary presentation copy. It can assemble two adjacent
+numeric lines into one equality when the values agree exactly, and carry a
+teacher-confirmed regression symbol into an immediately related substitution
+when the coefficients and result match. The original blocks and award links
+remain in the canonical record. Display normalisation covers decimal points,
+simple fractions, mathematical overbars and trailing explanatory prose.
+
+Verified criteria can omit draft wording. CA retains its dependencies and its
+follow-through rule. Conditional deductions, alternative solutions and grouped
+mark counts remain part of the approved scheme. A source-backed award with
+missing linked evidence requires review.
+
+Owned diagram crops retain their original image bytes in Word. A two-stage
+binary probability tree can be typeset when the admitted observation supplies
+all six branches and their labels. Other diagrams retain their source crop
+when their topology cannot be reconstructed safely. The cover, separate notes,
+four-column grid and automatic page extent follow the controlled profile.
+
 ## Preflight
 
 DOCX preflight checks native math count, page settings, tick identity, replacement

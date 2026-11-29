@@ -31,6 +31,10 @@ _QUESTION_START_RE = re.compile(
 _COMPOSITE_HEADER_SIGNAL_RE = re.compile(
     r"\b(?:MATHEMATICS|PAPER\s*[12]|(?:FORM|GRADE)\s*\d{1,2}|20\d{2}|TIME\s*[:=-])\b"
 )
+_MONTH_YEAR_RE = re.compile(
+    r"(?i)^(?:DATE\s*[:=-]\s*)?(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|"
+    r"JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s+(20\d{2})$"
+)
 
 
 class MetadataValidationError(ValueError):
@@ -118,8 +122,7 @@ def _single_candidate(candidates: set[str | int]) -> tuple[str | int | None, lis
     return (None, ordered) if ordered else (None, [])
 
 
-def _assessment_type_candidates(text: str) -> set[str | int]:
-    candidates: set[str | int] = set()
+def _header_lines(text: str) -> list[str]:
     header_lines: list[str] = []
     for raw_line in (text or "").splitlines():
         line = re.sub(r"\s+", " ", raw_line).strip()
@@ -131,19 +134,32 @@ def _assessment_type_candidates(text: str) -> set[str | int]:
         if len(header_lines) >= 30:
             break
 
-    for line in header_lines:
-        upper = line.upper()
+    return header_lines
+
+
+def extract_assessment_month(text: str, year: int | None) -> str | None:
+    months = {
+        match[1].upper() for line in _header_lines(text)
+        if (match := _MONTH_YEAR_RE.fullmatch(line)) and int(match[2]) == year
+    }
+    return next(iter(months)) if len(months) == 1 else None
+
+
+def _assessment_type_candidates(text: str) -> set[str | int]:
+    candidates: set[str | int] = set()
+    for line in _header_lines(text):
+        upper = line.upper().replace("STANDARDIZED TEST", "STANDARDISED TEST")
         if upper in _ASSESSMENT_TYPES:
             candidates.add(upper)
             continue
-        labelled = _LABELLED_ASSESSMENT_RE.fullmatch(line)
+        labelled = _LABELLED_ASSESSMENT_RE.fullmatch(upper)
         if labelled:
             candidates.add(labelled.group(1).upper())
             continue
         # Preserve compact legacy headers that place several source fields on
         # one all-uppercase line. Requiring a second header signal prevents
         # ordinary mathematical prose from becoming assessment metadata.
-        if line == upper and _COMPOSITE_HEADER_SIGNAL_RE.search(upper):
+        if line == line.upper() and _COMPOSITE_HEADER_SIGNAL_RE.search(upper):
             matches = {
                 assessment_type
                 for assessment_type in _ASSESSMENT_TYPES
