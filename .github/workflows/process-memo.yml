@@ -132,11 +132,22 @@ jobs:
       - name: Validate production provider configuration
         run: python -m engine.src.memo_engine.cli validate-provider-config
 
+      - name: Select the authorised provider scope
+        id: provider_scope
+        env:
+          MEMO_OPERATION: ${{ inputs.operation || 'process' }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+        run: python -m engine.src.memo_engine.luna_trial
+
       - name: Run hosted memo worker
         id: hosted_worker
         timeout-minutes: 38
         env:
           MEMO_OPERATION: ${{ inputs.operation || 'process' }}
+          MEMO_LUNA_TRIAL_SELECTED: ${{ steps.provider_scope.outputs.luna_trial }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ steps.provider_scope.outputs.luna_trial == 'true' && secrets.MEMO_LUNA_TRIAL_AUTHORIZATION || '' }}
+          OPENAI_API_KEY: ${{ (steps.provider_scope.outputs.luna_trial == 'true' || inputs.job_id == '9544a589-ef6f-4f52-946b-a29ac0cdab43') && secrets.OPENAI_API_KEY || '' }}
+          MEMO_OPENAI_ENABLED: ${{ (steps.provider_scope.outputs.luna_trial == 'true' || inputs.job_id == '9544a589-ef6f-4f52-946b-a29ac0cdab43') && vars.MEMO_OPENAI_ENABLED || 'false' }}
         run: |
           if [ "$MEMO_OPERATION" = revalidate_coordinates ]; then
             python -m engine.src.memo_engine.coordinate_revalidation "$MEMO_JOB_ID"

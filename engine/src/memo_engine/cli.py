@@ -15,11 +15,13 @@ from .provider_fabric import (
     DEFAULT_ADAPTERS,
     ProviderConfigurationError,
     ProviderFabric,
+    default_provider_registry,
     validate_production_provider_configuration,
 )
 from .http import SupabaseRest
 from .openai_adapter import OpenAIInterpreter
-from .openai_credit import CreditLedger
+from .openai_credit import CreditLedger, MODEL as LUNA_MODEL
+from .luna_trial import AUTHORIZATION_ENV, LunaTrial, LunaTrialFailure, strict_stage
 from .ingestion import IngestionError, ingest_bytes, validate_source_path
 from .normalization import NormalizationError, normalize_source
 from .semantic import build_semantic_plan, interpret_semantics
@@ -287,7 +289,12 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
 
     try:
         openai = None
-        if not admission_replay and os.environ.get("MEMO_OPENAI_ENABLED", "").strip().lower() == "true":
+        trial_selected = os.environ.get("MEMO_LUNA_TRIAL_SELECTED") == "true"
+        trial = LunaTrial.parse(os.environ.get(AUTHORIZATION_ENV, "")) if trial_selected else None
+        openai_enabled = os.environ.get("MEMO_OPENAI_ENABLED", "").strip().lower() == "true"
+        if trial and (not openai_enabled or admission_replay or replay_visual is not None):
+            raise LunaTrialFailure("LUNA_TRIAL_ROUTE_BLOCKED", "The authorised Luna route is unavailable for this job.")
+        if not trial and not admission_replay and openai_enabled:
             openai = OpenAIInterpreter(CreditLedger(db), os.environ, job_id=job_id)
         source_path = validate_source_path(job)
         source_bytes = db.download_object(BUCKET, source_path)
@@ -297,8 +304,36 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         db.upload_json(BUCKET, ingestion_path, ingestion)
 
         source = ingestion["source"]
-        if openai and (len(source_bytes) != 1_007_519 or source["sha256"] != PHASE85_SOURCE_SHA256):
+        if trial:
+            trial.bind(db, job, source["sha256"], now=dt.datetime.now(dt.UTC))
+            trial_env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id,
+                         "MEMO_VISUAL_PROVIDER_ORDER": "openai", "MEMO_APPROVED_PROVIDERS": "openai"}
+            openai = strict_stage(
+                lambda: OpenAIInterpreter(CreditLedger(db, bound_trial_job_id=job_id), trial_env, job_id=job_id),
+                "authorization",
+            )()
+            db.add_event(job, "luna_trial_route_bound", "ingestion", {
+                "model": LUNA_MODEL, "provider": "openai", "fallback_enabled": False,
+            })
+        elif openai and (len(source_bytes) != 1_007_519 or source["sha256"] != PHASE85_SOURCE_SHA256):
             raise IngestionError("OPENAI_SOURCE_IDENTITY_MISMATCH", "The verified pilot source changed. Conversion paused before interpretation.")
+        marking_interpreter = openai.marking if openai else None
+        semantic_classifier = openai.semantic if openai else None
+        guideline_verifier = openai.verify_guideline if openai and replay_visual else None
+        visual_options = {}
+        if trial:
+            marking_interpreter = strict_stage(openai.marking, "marking")
+            semantic_classifier = strict_stage(openai.semantic, "semantic")
+            guideline_verifier = strict_stage(openai.verify_guideline, "guideline_verification")
+            visual_options["provider_fabric"] = ProviderFabric(
+                env=trial_env, registry={"openai": default_provider_registry(trial_env)["openai"]},
+                adapters={"openai": openai.visual},
+            )
+        elif openai:
+            visual_options = {
+                "provider_fabric": ProviderFabric(adapters={**DEFAULT_ADAPTERS, "openai": openai.visual}),
+                "required_checkpoint_regions": PHASE85_SAVED_REGIONS,
+            }
         job = db.patch_job(
             job_id,
             "processing",
@@ -398,10 +433,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 progress_callback=visual_progress,
                 checkpoint_callback=visual_checkpoint,
                 checkpoint_record=visual_checkpoint_record,
-                **({
-                    "provider_fabric": ProviderFabric(adapters={**DEFAULT_ADAPTERS, "openai": openai.visual}),
-                    "required_checkpoint_regions": PHASE85_SAVED_REGIONS,
-                } if openai else {}),
+                **visual_options,
             )
             for artifact in visual_artifacts:
                 db.upload_object(
@@ -416,6 +448,9 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         if visual_summary.get("infrastructure_deferred"):
             provider_state = visual.get("provider_state") or {}
             circuit = (provider_state.get("circuits") or [{}])[0]
+            if trial:
+                raise LunaTrialFailure(str(circuit.get("reason") or "OPENAI_VISUAL_UNAVAILABLE"),
+                                       "Luna visual processing could not complete. No fallback ran.", "visual")
             raise VisualProviderDeferred(
                 str(circuit.get("reason") or "VISUAL_PROVIDER_UNAVAILABLE"),
                 (
@@ -433,6 +468,9 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                     "new_success_count": visual_summary.get("new_success_count", 0),
                 },
             )
+        if trial and visual_summary.get("content_failure_count"):
+            raise LunaTrialFailure("OPENAI_VISUAL_RESPONSE_FAILED",
+                                   "Luna did not return usable visual responses for every attempted region.", "visual")
         db.add_event(
             job,
             "phase2_visual_evidence_complete",
@@ -480,14 +518,14 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 cached_marking=None
             structure, marking = interpret_marking(
                 structure, normalized, visual,
-                interpreter=openai.marking if openai else None,
-                classifier=openai.semantic if openai else None,
+                interpreter=marking_interpreter,
+                classifier=semantic_classifier,
                 cached=cached_marking,
                 progress=lambda artifact: db.upload_json(BUCKET,marking_path,artifact),
             )
             db.upload_json(BUCKET,marking_path,marking)
             db.add_event(job,"marking_interpretation_complete","structure",marking["summary"])
-            if visual.get("guideline_revalidation"):
+            if trial or visual.get("guideline_revalidation"):
                 prefix = f"{job['user_id']}/{job_id}"
                 verification_path = f"{prefix}/internal/guideline_verification.json"
                 try:
@@ -497,7 +535,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 verification = verify_guideline(
                     structure, normalized, visual,
                     load_crop=lambda ref: db.download_object(BUCKET, f"{prefix}/{ref}"),
-                    verifier=openai.verify_guideline if openai and replay_visual else None,
+                    verifier=guideline_verifier,
                     cached=cached_verification,
                     checkpoint=lambda record: db.upload_json(BUCKET, verification_path, record),
                 )
@@ -573,6 +611,9 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             if build_semantic_plan(structure)[1]:
                 raise ValueError("Admission replay would require fresh semantic interpretation")
             semantic, semantic_cache_job_id, reusable_ai_results, partial_cache_job_id = None, None, [], None
+        elif trial:
+            # A fresh trial measures only its own admitted observations.
+            semantic, semantic_cache_job_id, reusable_ai_results, partial_cache_job_id = None, None, [], None
         else:
             (
                 semantic,
@@ -585,7 +626,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             semantic = interpret_semantics(
                 structure,
                 reusable_ai_results=reusable_ai_results,
-                **({"classifier": openai.semantic} if openai else {}),
+                **({"classifier": semantic_classifier} if semantic_classifier else {}),
             )
             if reusable_ai_results:
                 db.add_event(
@@ -700,7 +741,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 canonical, confirmed_corrections, structure["correction_overlay"],
             )
             validation = validate_canonical(canonical)
-        if visual.get("guideline_revalidation"):
+        if trial or visual.get("guideline_revalidation"):
             mathematics = validation["mathematical_consistency"]
             db.add_event(job, "guideline_mathematics_summary", "phase5_canonicalized", {
                 "checked_expressions": mathematics["checked_expression_count"],
@@ -1055,6 +1096,12 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         )
         return 0
 
+    except LunaTrialFailure as exc:
+        fail_processing_job(
+            db, job, code=exc.code, message=exc.public_message, stage="luna_provider_failed",
+            diagnostics={"provider": "openai", "trial_stage": exc.stage},
+        )
+        raise
     except VisualProviderDeferred as exc:
         fail_processing_job(
             db,

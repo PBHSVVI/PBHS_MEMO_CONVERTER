@@ -7,13 +7,15 @@ import os
 import re
 import sys
 import time
+from datetime import UTC, datetime
 
 from PIL import Image, ImageDraw, ImageFont
 
 from .ai_router import ProviderError
 from .http import SupabaseRest
+from .luna_trial import AUTHORIZATION_ENV, BINDING_PATH, LunaTrial, LunaTrialFailure
 from .openai_adapter import OpenAIInterpreter, check_model_access
-from .openai_credit import CreditLedger
+from .openai_credit import BUCKET, CreditLedger, credit_eligible, require_trial_capacity
 from .provider_fabric import (
     PRIVACY_SYNTHETIC_TEST, TASK_VISUAL_INTERPRETATION, ProviderTaskRequest,
     default_provider_registry, provider_ineligibility_reason,
@@ -94,6 +96,24 @@ def main() -> int:
         print("Luna catalogue access verified. Metadata check used zero inference calls.")
         if sys.argv[1:] == ["--synthetic"]:
             print(json.dumps(qualify(), sort_keys=True))
+        if sys.argv[1:] == ["--trial-access"]:
+            trial = LunaTrial.parse(os.environ.get(AUTHORIZATION_ENV, ""))
+            trial.require_active(datetime.now(UTC))
+            if (not credit_eligible(os.environ)
+                    or os.environ.get("MEMO_OPENAI_ENABLED") != "true"
+                    or os.environ.get("MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED") != "true"):
+                raise LunaTrialFailure("LUNA_TRIAL_ROUTE_BLOCKED", "The approved production Luna policy is unavailable.")
+            db = SupabaseRest()
+            capacity = require_trial_capacity(db, unstarted=True)
+            entries = db._request_json("POST", f"/storage/v1/object/list/{BUCKET}", body={
+                "prefix": BINDING_PATH.rsplit("/", 1)[0], "limit": 100, "offset": 0,
+            })
+            if not isinstance(entries, list) or any(row.get("name") == "phase101a.json" for row in entries):
+                raise LunaTrialFailure("LUNA_TRIAL_ALREADY_BOUND", "The single-job trial is no longer unclaimed.")
+            print("Luna trial preflight " + json.dumps(capacity, sort_keys=True))
+    except LunaTrialFailure as error:
+        print(json.dumps({"trial_error": error.code}))
+        return 1
     except ProviderError as error:
         print(json.dumps({"phase85_error": error.code, "http_status": error.http_status}))
         return 1

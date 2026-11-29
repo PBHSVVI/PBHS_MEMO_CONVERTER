@@ -10,7 +10,7 @@ on:
       openai_check:
         description: OpenAI verification mode (synthetic requires explicit credit approval)
         type: choice
-        options: ['off', 'access', 'synthetic']
+        options: ['off', 'access', 'synthetic', 'trial_access']
         default: 'off'
       reconcile_openai_ledger:
         description: Read the included-credit ledger and print only aggregate usage
@@ -37,7 +37,7 @@ jobs:
         run: python -m engine.src.memo_engine.openai_credit
 
   openai:
-    if: inputs.openai_check == 'access' || inputs.openai_check == 'synthetic'
+    if: inputs.openai_check == 'access' || inputs.openai_check == 'synthetic' || inputs.openai_check == 'trial_access'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -51,14 +51,18 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MEMO_OPENAI_ORGANIZATION: ${{ vars.MEMO_OPENAI_ORGANIZATION }}
           MEMO_OPENAI_PROJECT: ${{ vars.MEMO_OPENAI_PROJECT }}
-          MEMO_OPENAI_ENABLED: 'true'
+          MEMO_OPENAI_ENABLED: ${{ inputs.openai_check != 'trial_access' && 'true' || vars.MEMO_OPENAI_ENABLED }}
           MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED: ${{ vars.MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED }}
-          SUPABASE_URL: ${{ inputs.openai_check == 'synthetic' && secrets.SUPABASE_URL || '' }}
-          SUPABASE_SECRET_KEY: ${{ inputs.openai_check == 'synthetic' && secrets.SUPABASE_SECRET_KEY || '' }}
+          MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED: ${{ vars.MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ inputs.openai_check == 'trial_access' && secrets.MEMO_LUNA_TRIAL_AUTHORIZATION || '' }}
+          SUPABASE_URL: ${{ (inputs.openai_check == 'synthetic' || inputs.openai_check == 'trial_access') && secrets.SUPABASE_URL || '' }}
+          SUPABASE_SECRET_KEY: ${{ (inputs.openai_check == 'synthetic' || inputs.openai_check == 'trial_access') && secrets.SUPABASE_SECRET_KEY || '' }}
           OPENAI_CHECK_MODE: ${{ inputs.openai_check }}
         run: |
           if [ "$OPENAI_CHECK_MODE" = synthetic ]; then
             python -m engine.src.memo_engine.phase85_qualification --synthetic
+          elif [ "$OPENAI_CHECK_MODE" = trial_access ]; then
+            python -m engine.src.memo_engine.phase85_qualification --trial-access
           else
             python -m engine.src.memo_engine.phase85_qualification
           fi
