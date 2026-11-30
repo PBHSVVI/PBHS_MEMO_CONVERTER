@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 
+import pytest
+
 from engine.src.memo_engine.simple_guideline import CHECKS, compile_guideline, evaluate, project
 
 
@@ -93,3 +95,22 @@ def test_alternatives_can_repeat_shared_working_without_double_counting_or_reusi
     assert compile_guideline(bad, PACKET)[1] == ["ca_question_outside_source_context"]
     other["lines"][-1]["awards"].append(copy.deepcopy(other["lines"][-1]["awards"][0]))
     assert compile_guideline(authored, PACKET)[1] == ["empty_or_duplicate_award", "route_marks_differ_from_print"]
+
+
+def test_projection_preserves_the_owned_figure_and_keeps_advisory_notes_out_of_awards():
+    authored = guideline()
+    authored["source_notes"] = ["The excluded value remains outside the domain."]
+    normalized, issues = compile_guideline(authored, PACKET)
+    assert not issues
+    figure = {"asset_id": "owned", "reliable": True, "visual_evidence_ids": ["source"]}
+    original = {"question_id": "8.3", "printed_marks": 2, "source_page": 4, "source_region_asset": "crop.png",
+                "mark_points": [], "spatial_visual_groups": [figure]}
+    with pytest.raises(ValueError, match="not verified in the owned crop"):
+        project(original, PACKET, normalized, {"moderation": review()}, owned_figures={})
+    projected = project(original, PACKET, normalized, {"moderation": review()}, owned_figures={"figure1": figure})
+    attached = projected["spatial_visual_groups"][0]
+    assert attached["visual_evidence_ids"][0] == "source"
+    assert projected["primary_source_routes"][0][0] == attached["primary_step_id"]
+    assert projected["visual_solution_segments"][-1]["text"].startswith("Note — ")
+    assert len(projected["mark_points"]) == 2
+    assert figure["visual_evidence_ids"] == ["source"]

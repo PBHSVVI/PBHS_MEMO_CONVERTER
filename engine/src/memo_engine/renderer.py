@@ -909,7 +909,7 @@ def _format_duration(duration_minutes: int) -> str:
     return f"{minutes} MINUTES"
 
 
-def _cover(document: Document, canonical: dict[str, Any], page_count: int | None) -> None:
+def _cover(document: Document, canonical: dict[str, Any], page_count: int | None, *, review_draft: bool = False) -> None:
     meta = canonical.get("document_metadata", {})
     marks = canonical.get("totals", {}).get("computed")
     duration = meta.get("duration_minutes")
@@ -936,7 +936,16 @@ def _cover(document: Document, canonical: dict[str, Any], page_count: int | None
         _add_text(p, str(text).upper(), bold=True, size=size)
 
     p = document.add_paragraph(); _format_paragraph(p, before=19, after=3)
-    _add_text(p, f"MARKS: {marks}", bold=True, size=10)
+    if review_draft:
+        expected = canonical["totals"]["expected"]
+        _add_text(p, "PRIVATE REVIEW DRAFT — INCOMPLETE", bold=True, size=10)
+        p = document.add_paragraph(); _format_paragraph(p, after=3)
+        _add_text(p, f"VERIFIED MARKS: {marks} OF {expected}", bold=True, size=10)
+        p = document.add_paragraph(); _format_paragraph(p, after=3)
+        pending = ", ".join(canonical["audit"]["private_review_draft"]["pending_questions"])
+        _add_text(p, f"Working or marking criteria pending for: {pending}.", size=10)
+    else:
+        _add_text(p, f"MARKS: {marks}", bold=True, size=10)
     if duration is not None:
         p = document.add_paragraph(); _format_paragraph(p, after=1)
         _add_text(p, f"TIME: {_format_duration(int(duration))}", bold=True, size=10)
@@ -1085,8 +1094,11 @@ def render_docx(
     *,
     page_count: int | None = None,
     supplemental_assets: dict[str, tuple[bytes, str]] | None = None,
+    private_review_draft: bool = False,
 ) -> dict[str, Any]:
-    if canonical.get("status") != "render_ready":
+    draft = (private_review_draft and canonical.get("status") == "needs_review"
+             and bool((canonical.get("audit", {}).get("private_review_draft") or {}).get("pending_questions")))
+    if canonical.get("status") != "render_ready" and not draft:
         raise RenderingError("RENDER_INPUT_NOT_READY", "The canonical memo is not render-ready.")
     if canonical.get("render_profile") != RENDER_PROFILE:
         raise RenderingError("RENDER_PROFILE_UNSUPPORTED", "The selected renderer profile is not supported by Phase 6.")
@@ -1098,7 +1110,7 @@ def render_docx(
     document = Document()
     _set_doc_defaults(document)
     _configure_section(document, canonical)
-    _cover(document, canonical, page_count)
+    _cover(document, canonical, page_count, review_draft=draft)
     _notes(document)
     document.add_page_break()
 
@@ -1394,6 +1406,7 @@ def render_outputs(
     output_dir: str | Path,
     *,
     supplemental_assets: dict[str, tuple[bytes, str]] | None = None,
+    private_review_draft: bool = False,
 ) -> dict[str, Any]:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1403,7 +1416,7 @@ def render_outputs(
     # the final PDF. Second pass writes the cover extent and exports again.
     draft_preflight = render_docx(
         canonical, source_bytes, docx_path, page_count=None,
-        supplemental_assets=supplemental_assets,
+        supplemental_assets=supplemental_assets, private_review_draft=private_review_draft,
     )
     if not draft_preflight["passed"]:
         raise RenderingError("RENDER_DOCX_PREFLIGHT_FAILED", "The generated DOCX failed structural preflight.")
@@ -1412,7 +1425,7 @@ def render_outputs(
 
     final_preflight = render_docx(
         canonical, source_bytes, docx_path, page_count=pages,
-        supplemental_assets=supplemental_assets,
+        supplemental_assets=supplemental_assets, private_review_draft=private_review_draft,
     )
     if not final_preflight["passed"]:
         raise RenderingError("RENDER_DOCX_PREFLIGHT_FAILED", "The final DOCX failed structural preflight.")
@@ -1423,7 +1436,7 @@ def render_outputs(
         pages = final_pages
         final_preflight = render_docx(
             canonical, source_bytes, docx_path, page_count=pages,
-            supplemental_assets=supplemental_assets,
+            supplemental_assets=supplemental_assets, private_review_draft=private_review_draft,
         )
         pdf_path = convert_docx_to_pdf(docx_path, output_dir)
         final_pages = pdf_page_count(pdf_path)

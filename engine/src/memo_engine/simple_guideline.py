@@ -175,19 +175,40 @@ def evaluate(draft, moderate, verify, packet):
     return {**result, "issues": [], "guideline": guideline}
 
 
-def project(question, packet, guideline, evidence):
+def project(question, packet, guideline, evidence, *, owned_figures=None):
     """Attach source references after independently moderated admission."""
     target = copy.deepcopy(question)
     if (str(target["question_id"]) != packet["question"] or target["printed_marks"] != packet["allocation"]
             or target.get("content_override") or target.get("teacher_marking_text") or target.get("mark_points")):
         raise ValueError("Existing source or teacher marking requires reconciliation")
-    if target.get("spatial_visual_groups"):
+    if target.get("spatial_visual_groups") and owned_figures is None:
         raise ValueError("The qualification requires verified figure attachment first")
+    if owned_figures is not None:
+        groups = target.get("spatial_visual_groups") or []
+        if any(not group.get("reliable") or group not in owned_figures.values() for group in groups):
+            raise ValueError("The source figure is not verified in the owned crop")
     proof = fingerprint(evidence)
     source_ref = {"file_id": "source_1", "page": target["source_page"]}
     target["visual_solution_segments"], target["primary_source_routes"] = [], []
+    figure_ids = []
+    for index, group in enumerate(target.get("spatial_visual_groups") or []):
+        identifier = fingerprint([proof, "figure", index])[:20]
+        group["primary_step_id"] = identifier
+        group["visual_evidence_ids"] = [*group["visual_evidence_ids"], identifier]
+        figure_ids.append(identifier)
+    notes = []
+    if owned_figures is not None:
+        # Source notes are displayed separately from marking criteria and award links.
+        for index, note in enumerate(guideline["source_notes"]):
+            if not note.strip():
+                continue
+            identifier = fingerprint([proof, "note", index])[:20]
+            notes.append({"text": f"Note — {note.strip()}", "canonical_latex": None,
+                          "raw_transcription": note, "source_ref": source_ref,
+                          "rendered_asset_ref": target["source_region_asset"], "confidence": 1.0,
+                          "interpretation_evidence_id": identifier})
     for route_index, route in enumerate(guideline["routes"]):
-        route_ids = []
+        route_ids = list(figure_ids)
         for line_index, line in enumerate(route["lines"]):
             identifier = fingerprint([proof, route_index, line_index])[:20]
             route_ids.append(identifier)
@@ -210,6 +231,12 @@ def project(question, packet, guideline, evidence):
                     "solution_evidence_ids": [identifier],
                     "primary_source_annotations": [award["source_note"]] if award["source_note"] else [],
                 })
+        if route_index == 0:
+            for note in notes:
+                target["visual_solution_segments"].append({
+                    **note, "evidence_order": len(target["visual_solution_segments"]),
+                })
+                route_ids.append(note["interpretation_evidence_id"])
         target["primary_source_routes"].append(route_ids)
     target["primary_source_proof"] = {"proposal_digest": proof, "crop_sha256": packet["crop_sha256"],
                                       "moderation_digest": fingerprint(evidence["moderation"])}

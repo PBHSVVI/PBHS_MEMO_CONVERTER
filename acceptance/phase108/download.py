@@ -19,7 +19,7 @@ from engine.src.memo_engine.openai_credit import BUCKET, PBHS_URL
 
 def retrieve(run, owner, metadata, workspace, openssl):
     name = metadata["archive"]
-    if not re.fullmatch(r"phase10[78]-(?:evidence|comparison)\.json", name):
+    if not re.fullmatch(r"phase10[789]-(?:evidence|comparison)\.json", name):
         raise ValueError("Unexpected private comparison filename")
     if not re.fullmatch(r"\d{1,20}", run) or not re.fullmatch(r"[0-9a-f-]{36}", owner):
         raise ValueError("Invalid private comparison scope")
