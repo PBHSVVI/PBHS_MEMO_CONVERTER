@@ -7,7 +7,7 @@ from engine.src.memo_engine.openai_adapter import OpenAIInterpreter
 from engine.src.memo_engine.openai_credit import MODEL
 from engine.src.memo_engine.phase106_recovery import financial_inventory
 from engine.src.memo_engine.primary_guideline import proposal_schema
-from engine.src.memo_engine.rolling_credit import RollingRequestLedger, _account_objects
+from engine.src.memo_engine.rolling_credit import RollingRequestLedger, _account_objects, digest
 from engine.tests.test_phase85_openai import _env, _request
 
 
@@ -44,13 +44,48 @@ def test_missing_transaction_service_denies_provider_post(monkeypatch):
 
     job = "bound"
     ledger = RollingRequestLedger(unavailable, job=job, source_digest="source", item="item",
-                                  purpose="primary", request_digest="request")
+                                  purpose="primary", request_digest="request", persist_receipt=unexpected)
     env = {**_env(), "MEMO_LUNA_BOUND_JOB": job}
     monkeypatch.setattr(openai_adapter.urllib.request, "urlopen", unexpected)
     with pytest.raises(ProviderError, match="approval could not be committed"):
         OpenAIInterpreter(ledger, env, job_id=job).primary_guideline(
             "primary", "synthetic", proposal_schema(), _request().crop_bytes, "image/png", deadline=10**12,
         )
+
+
+@pytest.mark.parametrize("persistence_fails", [False, True])
+def test_private_financial_receipt_precedes_verified_settlement(monkeypatch, persistence_fails):
+    events = []
+
+    def persist(record):
+        events.append(("private", record))
+        if persistence_fails:
+            raise OSError("no private storage access")
+
+    ledger = RollingRequestLedger(lambda: None, job="bound", source_digest="source", item="item",
+                                  purpose="primary", request_digest="request", persist_receipt=persist)
+    monkeypatch.setattr(ledger, "_call", lambda statement, args: events.append((statement, args)))
+    receipt = {"model": MODEL, "stage": "primary", "service_tier": "default", "status": "success",
+               "response_id": "resp_Synthetic", "usage_verified": True,
+               "usage": {"input_tokens": 2, "output_tokens": 1, "estimated_cost_nusd": 700,
+                         "estimated_upper_cost_nusd": 750}}
+    if persistence_fails:
+        with pytest.raises(ProviderError, match="full reservation remains outstanding"):
+            ledger.finish(1000, receipt)
+        assert len(events) == 1
+    else:
+        ledger.finish(1000, receipt)
+        assert events[1][0].startswith("SELECT memo_credit.settle")
+        assert events[1][1][-1] == events[0][1]["audit_digest"]
+        assert events[1][1][2:7] == (True, True, "resp_Synthetic", 700, 750)
+    assert events[0][0] == "private"
+    stored = events[0][1]
+    assert stored["audit_digest"] == digest(stored["receipt"])
+    assert stored["receipt"]["pricing_nusd_per_token"] == {
+        "input": 100, "cached_input": 10, "cache_write": 125, "output": 500,
+    }
+    assert stored["receipt"]["reserved_nusd"] == 1000
+    assert stored["receipt"]["settlement_status"] == "verified"
 
 
 def test_phase106_rollup_includes_followup_extension(monkeypatch):

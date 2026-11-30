@@ -33,11 +33,77 @@ on:
         description: Exact private seven-check run for zero-inference admission replay
         type: string
         required: false
+      phase107_mode:
+        description: Isolated Phase 10.7B ledger verification or approved single experiment
+        type: choice
+        options: ['off', 'connection', 'representative']
+        default: 'off'
 
 permissions:
   contents: read
 
 jobs:
+  phase107:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' &&
+      github.run_attempt == 1 && inputs.phase107_mode != 'off' &&
+      inputs.openai_check == 'off' && !inputs.reconcile_openai_ledger &&
+      !inputs.check_provider_connectivity
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: pbhs-phase107-representative
+    concurrency:
+      group: pbhs-phase107-representative
+      cancel-in-progress: false
+    steps:
+      - name: Verify approved execution commit and dispatch
+        env:
+          APPROVED_SHA: ${{ vars.MEMO_PHASE107_EXECUTION_SHA }}
+          APPROVED_RUN_ID: ${{ vars.MEMO_PHASE107_RUN_ID }}
+          APPROVED_MODE: ${{ vars.MEMO_PHASE107_MODE }}
+          REQUESTED_MODE: ${{ inputs.phase107_mode }}
+        run: |
+          if [ -z "$APPROVED_SHA" ] || [ "$GITHUB_SHA" != "$APPROVED_SHA" ] ||
+             [ "$GITHUB_RUN_ID" != "$APPROVED_RUN_ID" ] || [ "$REQUESTED_MODE" != "$APPROVED_MODE" ]; then
+            echo 'The isolated Phase 10.7B dispatch is outside its approved scope.'
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the isolated worker and OCR
+        run: |
+          python -m pip install --disable-pip-version-check -r engine/requirements.txt -r acceptance/phase107/requirements.txt
+          if ! command -v tesseract >/dev/null 2>&1; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tesseract-ocr
+          fi
+      - name: Verify the restricted TLS connection before inference
+        env:
+          MEMO_PHASE107_CREDIT_DSN: ${{ secrets.MEMO_PHASE107_CREDIT_DSN }}
+        run: python -m engine.src.memo_engine.phase107_experiment
+      - name: Run the five-item Luna experiment once
+        if: inputs.phase107_mode == 'representative'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MEMO_OPENAI_ORGANIZATION: ${{ vars.MEMO_OPENAI_ORGANIZATION }}
+          MEMO_OPENAI_PROJECT: ${{ vars.MEMO_OPENAI_PROJECT }}
+          MEMO_OPENAI_ENABLED: ${{ vars.MEMO_OPENAI_ENABLED }}
+          MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED: ${{ vars.MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED }}
+          MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED: ${{ vars.MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_PHASE107_CREDIT_DSN: ${{ secrets.MEMO_PHASE107_CREDIT_DSN }}
+          PHASE103_MODE: primary_representative
+        run: python -m engine.src.memo_engine.phase103_replay
+
   ledger:
     if: inputs.reconcile_openai_ledger
     runs-on: ubuntu-latest
@@ -108,7 +174,7 @@ jobs:
           fi
 
   qualify:
-    if: inputs.openai_check != 'synthetic' && !inputs.reconcile_openai_ledger
+    if: inputs.openai_check != 'synthetic' && !inputs.reconcile_openai_ledger && inputs.phase107_mode == 'off'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 

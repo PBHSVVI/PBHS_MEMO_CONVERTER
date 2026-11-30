@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import time
 from datetime import UTC, datetime
@@ -26,6 +27,8 @@ REPRESENTATIVES = {"1.2", "4.1.2", "5.2.2", "5.2.5", "2.1"}
 CONTROL = "2.1"
 BASELINE = "46359407870"
 PHASE_LIMIT = 250_000_000
+EXPERIMENT_LIMIT = 77_119_625
+REQUEST_LIMIT = 7_956_750
 
 
 def prepare(structure, normalized, visual, crops, job_id, source_digest):
@@ -62,15 +65,28 @@ def _connect():
     project = "njrqiurqljwtuqrvguhj"
     user, host = config.get("user"), config.get("host") or ""
     direct = user == "memo_phase107_worker" and host == f"db.{project}.supabase.co"
-    pooled = (user == f"memo_phase107_worker.{project}" and host.endswith(".pooler.supabase.com")
-              and "," not in host)
+    pooled = (user == f"memo_phase107_worker.{project}" and host == "aws-0-eu-west-2.pooler.supabase.com"
+              and config.get("port") in (None, "5432"))
     if (config.get("sslmode") != "verify-full" or not (direct or pooled) or config.get("hostaddr")
             or config.get("dbname") != "postgres"):
         raise ValueError("A restricted TLS-verified credit connection is required")
     return psycopg.connect(dsn, connect_timeout=10)
 
 
-def _provider(stage, prompt, schema, task, trial, job_id, deadline):
+def verify_connection():
+    with _connect() as connection:
+        role, tls = connection.execute(
+            "SELECT current_user, (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid())"
+        ).fetchone()
+        if role != "memo_phase107_worker" or not tls:
+            raise ValueError("Unexpected ledger connection identity or TLS state")
+        balance = connection.execute("SELECT memo_credit.balance()").fetchone()[0]
+        if not balance or balance["phase107_commitment_nusd"] != 0:
+            raise ValueError("The hosted ledger is not at its initial balance")
+    return {"worker_identity_verified": True, "sslmode": "verify-full", "backend_tls": True, "balance": balance}
+
+
+def _provider(stage, prompt, schema, task, trial, job_id, deadline, persist_receipt):
     _, packet, _, asset, crop, item, _, _, envelope = task
     if primary_request_ceiling(stage, prompt, schema, crop) > envelope[stage]:
         raise ValueError("Request differs from the qualified reservation envelope")
@@ -78,6 +94,7 @@ def _provider(stage, prompt, schema, task, trial, job_id, deadline):
     binding = fingerprint([VERSION, stage, packet["crop_sha256"], prompt, schema])
     ledger = RollingRequestLedger(
         _connect, job=job_id, source_digest=trial.source_sha256, item=item, purpose=stage, request_digest=binding,
+        persist_receipt=persist_receipt,
     )
     env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id}
     response = OpenAIInterpreter(ledger, env, job_id=job_id).primary_guideline(
@@ -151,12 +168,15 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
             raise ValueError("Live job changed during read-only qualification")
         return {**plan, "new_inference_calls": 0, "live_job_unchanged": True}
 
-    if not plan["plan_within_ceilings"] or os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+    if (not plan["plan_within_ceilings"] or proposed != EXPERIMENT_LIMIT
+            or max(cap for task in tasks.values() for cap in task[-1].values()) != REQUEST_LIMIT
+            or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
         raise ValueError("Only an original, financially qualified dispatch is eligible")
     trial.require_source(db, job, trial.source_sha256, now=datetime.now(UTC))
     with _connect() as connection:
         balance = connection.execute("SELECT memo_credit.balance()").fetchone()[0]
         if (not balance or balance["history_digest"] != finance["history_digest"]
+                or balance["phase107_commitment_nusd"] != 0
                 or proposed > min(balance["phase107_remaining_nusd"], balance["pilot_remaining_nusd"])):
             raise ValueError("The transactional balance differs from the reconciled historical inventory")
     run_id = str(int(os.environ["GITHUB_RUN_ID"]))
@@ -170,7 +190,13 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
             db.upload_json(BUCKET, f"{output}/{task[5]}-{stage}.json", value, upsert=False)
 
         def ask(stage, prompt, schema):
-            return _provider(stage, prompt, schema, task, trial, job_id, deadline)
+            def retain_receipt(value):
+                path = f"{output}/{task[5]}-{stage}-credit.json"
+                db.upload_json(BUCKET, path, value, upsert=False)
+                if db.download_json(BUCKET, path) != value:
+                    raise ValueError("Private financial receipt does not match its durable copy")
+
+            return _provider(stage, prompt, schema, task, trial, job_id, deadline, retain_receipt)
 
         result = evaluate(task, editor=lambda prompt: ask("primary", prompt, proposal_schema()),
                           moderator=lambda prompt: ask("moderation", prompt, moderation_schema()),
@@ -199,3 +225,10 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     return {"items": outcomes, "transactional_credit": final_balance, "live_job_unchanged": True,
             "full_form3_render_ready": canonical["status"] == "render_ready",
             "representative_requires_independent_controller_review": True}
+
+
+if __name__ == "__main__":
+    try:
+        print("Phase 10.7B restricted connection " + json.dumps(verify_connection(), sort_keys=True))
+    except Exception as error:
+        raise SystemExit(f"Phase 10.7B restricted connection failed ({type(error).__name__})") from None

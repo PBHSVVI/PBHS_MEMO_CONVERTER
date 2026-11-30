@@ -8,7 +8,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 
 from .ai_router import ProviderError
-from .openai_adapter import _usage
+from .openai_adapter import CACHE_WRITE_RATE, CACHED_RATE, INPUT_RATE, OUTPUT_RATE, _usage
 from .openai_credit import BUCKET, LEDGER, MODEL, PBHS_URL, SLOT_CEILING_NUSD, SLOT_COUNT, TRIAL_SLOT_CEILING_NUSD, TRIAL_SLOT_COUNT
 from .phase105_credit import EXTENSION, EXTENSION_COUNT, EXTENSION_START, REQUEST_CEILING_NUSD
 from .phase106_recovery import FOLLOWUP_CEILING_NUSD, FOLLOWUP_COUNT, FOLLOWUP_LEDGER, FOLLOWUP_START
@@ -118,9 +118,10 @@ class RollingRequestLedger:
 
     synthetic = False
 
-    def __init__(self, connect, *, job, source_digest, item, purpose, request_digest):
+    def __init__(self, connect, *, job, source_digest, item, purpose, request_digest, persist_receipt):
         self.connect, self.bound_trial_job_id, self.source_digest = connect, job, source_digest
         self.item, self.purpose, self.request_digest = item, purpose, request_digest
+        self.persist_receipt = persist_receipt
 
     def _call(self, statement, args):
         try:
@@ -141,13 +142,43 @@ class RollingRequestLedger:
 
     def finish(self, reserved, receipt):
         usage, provider_id = receipt.get("usage") or {}, receipt.get("response_id")
-        verified = (receipt.get("usage_verified") is True and isinstance(provider_id, str)
+        verified = (receipt.get("usage_verified") is True and receipt.get("service_tier") == "default"
+                    and isinstance(provider_id, str)
                     and bool(re.fullmatch(r"resp_[A-Za-z0-9_-]+", provider_id))
                     and type(usage.get("estimated_cost_nusd")) is int
                     and type(usage.get("estimated_upper_cost_nusd")) is int
                     and 0 <= usage["estimated_cost_nusd"] <= usage["estimated_upper_cost_nusd"] <= reserved)
+        record = {
+            "schema_version": 1,
+            "job_id": self.bound_trial_job_id,
+            "source_sha256": self.source_digest,
+            "item": self.item,
+            "purpose": self.purpose,
+            "request_digest": self.request_digest,
+            "reserved_nusd": reserved,
+            "model": receipt["model"],
+            "service_tier": receipt.get("service_tier"),
+            "provider_response_id": provider_id,
+            "provider_status": receipt["status"],
+            "usage": usage,
+            "usage_verified": verified,
+            "pricing_nusd_per_token": {
+                "input": INPUT_RATE, "cached_input": CACHED_RATE,
+                "cache_write": CACHE_WRITE_RATE, "output": OUTPUT_RATE,
+            },
+            "priced_nusd": usage["estimated_cost_nusd"] if verified else None,
+            "conservative_nusd": usage["estimated_upper_cost_nusd"] if verified else reserved,
+            "settlement_status": "verified" if verified else "uncertain",
+        }
+        audit_digest = digest(record)
+        try:
+            self.persist_receipt({"receipt": record, "audit_digest": audit_digest})
+        except Exception:
+            raise ProviderError(
+                "OPENAI_RECEIPT_NOT_RETAINED", "The private financial receipt could not be confirmed. The full reservation remains outstanding.",
+            ) from None
         self._call("SELECT memo_credit.settle(%s, %s, %s, %s, %s, %s, %s, %s)", (
             self.item, self.purpose, verified, verified and receipt["status"] == "success",
             provider_id if verified else None, usage.get("estimated_cost_nusd") if verified else None,
-            usage.get("estimated_upper_cost_nusd") if verified else None, digest(receipt),
+            usage.get("estimated_upper_cost_nusd") if verified else None, audit_digest,
         ))

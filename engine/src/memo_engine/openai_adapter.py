@@ -294,7 +294,8 @@ class OpenAIInterpreter:
             "status": error.code if error else "success", "elapsed_ms": elapsed,
             "usage": usage, "quota": quota,
             "charged_budget_nusd": usage["estimated_upper_cost_nusd"] if contract_ok else reserved,
-            **({"usage_verified": bool(contract_ok), "response_id": response_id}
+            **({"usage_verified": bool(contract_ok), "response_id": response_id if response_verified else None,
+                "service_tier": "default" if payload.get("service_tier") == "default" else None}
                if stage in PRIMARY_OUTPUT_LIMITS else {}),
         })
         if error:
