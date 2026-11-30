@@ -19,7 +19,7 @@ on:
       phase103_mode:
         description: Isolated Phase 10.3 branch replay mode
         type: choice
-        options: ['inspect', 'targeted', 'checkpoint_audit', 'admission_replay', 'quality_plan', 'quality_recovery', 'quality_cached', 'quality_audit', 'quality_followup_plan', 'quality_followup']
+        options: ['inspect', 'targeted', 'checkpoint_audit', 'admission_replay', 'quality_plan', 'quality_recovery', 'quality_cached', 'quality_audit', 'quality_followup_plan', 'quality_followup', 'quality_followup_cached']
         default: 'inspect'
       phase103_source_run:
         description: Existing private comparison run for the read-only checkpoint audit
@@ -27,6 +27,10 @@ on:
         required: false
       phase105_response_run:
         description: Exact private recovery run for zero-inference admission replay
+        type: string
+        required: false
+      phase106_response_run:
+        description: Exact private seven-check run for zero-inference admission replay
         type: string
         required: false
 
@@ -68,7 +72,7 @@ jobs:
             sudo apt-get install -y -qq tesseract-ocr
           fi
       - name: Install private comparison renderer
-        if: github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && (inputs.phase103_mode == 'targeted' || inputs.phase103_mode == 'quality_recovery' || inputs.phase103_mode == 'quality_cached' || inputs.phase103_mode == 'quality_followup')
+        if: github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && (inputs.phase103_mode == 'targeted' || inputs.phase103_mode == 'quality_recovery' || inputs.phase103_mode == 'quality_cached' || inputs.phase103_mode == 'quality_followup' || inputs.phase103_mode == 'quality_followup_cached')
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update -qq
@@ -89,6 +93,7 @@ jobs:
           PHASE103_MODE: ${{ inputs.phase103_mode }}
           PHASE103_SOURCE_RUN: ${{ inputs.phase103_source_run }}
           PHASE105_RESPONSE_RUN: ${{ inputs.phase105_response_run }}
+          PHASE106_RESPONSE_RUN: ${{ inputs.phase106_response_run }}
         run: |
           if [ "$PHASE103_REPLAY" = true ]; then
             python -m engine.src.memo_engine.phase103_replay

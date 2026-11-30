@@ -123,6 +123,11 @@ def unchanged_reading(labels: dict, reading: dict) -> bool:
     ) == 1
 
 
+def kept_explicit_awards(returned: list[str], expected: dict) -> bool:
+    acknowledged = [label.strip().upper() for label in returned if label.strip().lower().rstrip(".") not in _NO_CHANGE]
+    return sorted(acknowledged) == sorted(expected)
+
+
 def source_span(text: str, quote: str) -> tuple[int, int] | None:
     content, fragment = _compact(text), _compact(quote)
     start = content.find(fragment)
@@ -166,7 +171,7 @@ def bind_editor_result(draft: dict, outcome: dict, labels: dict, explicit: dict,
         reasons.append("editor_" + outcome["decision"])
     if not all(outcome["checks"].get(check) is True for check in checks) or not outcome["ambiguities_resolved"]:
         reasons.append("editor_checks_incomplete")
-    if sorted(outcome["explicit_awards"]) != sorted(explicit):
+    if not kept_explicit_awards(outcome["explicit_awards"], explicit):
         reasons.append("editor_source_awards_not_preserved")
     for row in outcome["readings"]:
         if not unchanged_reading(labels, row):

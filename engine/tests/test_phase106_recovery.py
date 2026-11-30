@@ -4,7 +4,16 @@ import pytest
 
 from engine.src.memo_engine import phase106_recovery as recovery
 from engine.src.memo_engine.ai_router import ProviderError
+from engine.src.memo_engine.guideline_editor import kept_explicit_awards
 from engine.tests.test_phase105_guideline import LedgerStorage
+
+
+def test_explicit_acknowledgements_accept_noop_or_spacing_without_ignoring_real_requirements():
+    assert kept_explicit_awards(["None."], {})
+    assert kept_explicit_awards([" e1 "], {"E1": {}})
+    assert not kept_explicit_awards(["None."], {"E1": {}})
+    assert not kept_explicit_awards(["E1"], {})
+    assert not kept_explicit_awards(["E1", "E1"], {"E1": {}})
 
 
 def test_followup_reservations_are_independent_of_prior_settlements(monkeypatch):

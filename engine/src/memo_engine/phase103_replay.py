@@ -408,7 +408,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
     quality = None
     quality_financials = None
     prior_quality = None
-    followup_modes = {"quality_followup_plan", "quality_followup"}
+    followup_modes = {"quality_followup_plan", "quality_followup", "quality_followup_cached"}
     if quality_mode:
         from .phase105_recovery import QuestionRecovery
 
@@ -426,7 +426,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
                 raise ValueError("Invalid private replay run")
             private_prefix = f"{trial.owner_id}/phase105-comparisons/{run_id}"
             if quality_mode in followup_modes:
-                from .phase106_recovery import PHASE105_FINAL_RUN, prepare_followup, run_followup
+                from .phase106_recovery import PHASE105_FINAL_RUN, prepare_followup, reuse_followup, run_followup
 
                 progress("phase106_saved_baseline")
                 baseline = db.download_json(BUCKET, f"{trial.owner_id}/phase105-comparisons/{PHASE105_FINAL_RUN}/verification.json")
@@ -434,8 +434,17 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
                         or sum(row["accepted"] for row in baseline["items"].values()) != 18):
                     raise ValueError("The final Phase 10.5 verification record is incomplete")
                 prior_quality = baseline
-                targets, request_plan = prepare_followup(quality, prior_quality)
-                progress("phase106_request_plan", request_plan)
+                if quality_mode == "quality_followup_cached":
+                    receipt = reuse_followup(quality, prior_quality, os.environ["PHASE106_RESPONSE_RUN"])
+                    if any(row["accepted"] and not receipt["items"][key]["accepted"]
+                           for key, row in prior_quality["items"].items()):
+                        raise ValueError("The paid Phase 10.6 run lost an admitted item")
+                    prior_quality = receipt
+                    private_prefix = f"{trial.owner_id}/phase106-comparisons/{run_id}"
+                    progress("phase106_responses_reused", {"count": len(quality.results)})
+                else:
+                    targets, request_plan = prepare_followup(quality, prior_quality)
+                    progress("phase106_request_plan", request_plan)
                 if quality_mode == "quality_followup":
                     trial.require_source(db, job, hashlib.sha256(source).hexdigest(), now=datetime.now(UTC))
                     private_prefix = f"{trial.owner_id}/phase106-comparisons/{run_id}"
@@ -476,7 +485,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         if canonical["status"] == "render_ready" and validation["passed"]:
             progress("private_render")
             output = _render_private(db, private_prefix, canonical, source, crops)
-    if quality_mode in {"quality_recovery", "quality_cached", "quality_followup"}:
+    if quality_mode in {"quality_recovery", "quality_cached", "quality_followup", "quality_followup_cached"}:
         db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
         db.upload_json(BUCKET, f"{private_prefix}/canonical.json", canonical, upsert=False)
         db.upload_json(BUCKET, f"{private_prefix}/validation.json", validation, upsert=False)
@@ -517,6 +526,11 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         extension = extension_usage(db)
         cumulative_nusd += extension["priced_nusd"]
         worst_nusd += EXTENSION_COUNT * REQUEST_CEILING_NUSD
+        if quality_mode == "quality_followup_cached":
+            from .phase106_recovery import FOLLOWUP_CEILING_NUSD, FOLLOWUP_COUNT, followup_usage
+
+            cumulative_nusd += followup_usage(db)["priced_nusd"]
+            worst_nusd += FOLLOWUP_COUNT * FOLLOWUP_CEILING_NUSD
     if db.get_job(job_id) != job or _count_corrections(db, job_id):
         raise ValueError("Live state changed during replay")
     observations = []
@@ -600,7 +614,7 @@ def main() -> int:
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
         elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached", "quality_audit",
-                      "quality_followup_plan", "quality_followup"}:
+                      "quality_followup_plan", "quality_followup", "quality_followup_cached"}:
             report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"],
                             quality_mode=mode if mode.startswith("quality_") else "")
         else:
