@@ -31,6 +31,10 @@ EXPERIMENT_LIMIT = 77_119_625
 REQUEST_LIMIT = 7_956_750
 
 
+class ConnectionQualificationError(ValueError):
+    pass
+
+
 def prepare(structure, normalized, visual, crops, job_id, source_digest):
     result = {}
     for question in structure["questions"]:
@@ -69,7 +73,7 @@ def _connect():
               and config.get("port") in (None, "5432"))
     if (config.get("sslmode") != "verify-full" or not (direct or pooled) or config.get("hostaddr")
             or config.get("dbname") != "postgres"):
-        raise ValueError("A restricted TLS-verified credit connection is required")
+        raise ConnectionQualificationError("The restricted DSN failed the approved endpoint or TLS-mode check")
     return psycopg.connect(dsn, connect_timeout=10)
 
 
@@ -78,11 +82,13 @@ def verify_connection():
         role, tls = connection.execute(
             "SELECT current_user, (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid())"
         ).fetchone()
-        if role != "memo_phase107_worker" or not tls:
-            raise ValueError("Unexpected ledger connection identity or TLS state")
+        if role != "memo_phase107_worker":
+            raise ConnectionQualificationError("The restricted connection authenticated as an unexpected role")
+        if not tls:
+            raise ConnectionQualificationError("The client verified TLS to the pooler, but PostgreSQL reported that the backend connection has no TLS")
         balance = connection.execute("SELECT memo_credit.balance()").fetchone()[0]
         if not balance or balance["phase107_commitment_nusd"] != 0:
-            raise ValueError("The hosted ledger is not at its initial balance")
+            raise ConnectionQualificationError("The hosted ledger is not at its initial balance")
     return {"worker_identity_verified": True, "sslmode": "verify-full", "backend_tls": True, "balance": balance}
 
 
@@ -230,5 +236,7 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
 if __name__ == "__main__":
     try:
         print("Phase 10.7B restricted connection " + json.dumps(verify_connection(), sort_keys=True))
+    except ConnectionQualificationError as error:
+        raise SystemExit(f"Phase 10.7B restricted connection failed: {error}") from None
     except Exception as error:
         raise SystemExit(f"Phase 10.7B restricted connection failed ({type(error).__name__})") from None

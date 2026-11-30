@@ -96,6 +96,17 @@ jobs:
         env:
           MEMO_PHASE107_CREDIT_DSN: ${{ secrets.MEMO_PHASE107_CREDIT_DSN }}
         run: python -m engine.src.memo_engine.phase107_experiment
+      - name: Check direct database reachability without credentials
+        if: failure() && inputs.phase107_mode == 'connection'
+        run: |
+          python - <<'PY'
+          import socket
+          try:
+              with socket.create_connection(("db.njrqiurqljwtuqrvguhj.supabase.co", 5432), timeout=6):
+                  print("Direct database TCP reachable.")
+          except OSError:
+              print("Direct database TCP unreachable from this runner.")
+          PY
       - name: Run the five-item Luna experiment once
         if: inputs.phase107_mode == 'representative'
         env:
