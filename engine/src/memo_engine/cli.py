@@ -561,6 +561,8 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             structure, source_admission = strict_stage(source_converter.convert, "source_guidelines")(
                 structure, normalized, visual,
                 load_crop=lambda ref: db.download_object(BUCKET, f"{prefix}/{ref}"), load=saved_record, save=retain_record,
+                source=source_bytes, store_crop=lambda ref, image: db.upload_object(
+                    BUCKET, f"{prefix}/{ref}", image, content_type="image/png"),
             )
             db.add_event(job, "luna_source_guidelines_complete", "structure", {
                 "verified_items": sum(item["admitted"] for item in source_admission.values()),

@@ -40,6 +40,10 @@ for(let attempt=0;attempt<24;attempt++) {
 }
 if(!ready) throw new Error(`Authenticated dispatch preflight did not pass (${diagnostic.status} ${diagnostic.code})`);
 console.log('Authenticated dispatch preflight verified');
+if (process.argv.includes('--browser-setup')) {
+  await writeFile(`${work}/teacher-session.json`, JSON.stringify({email,password}), {mode:0o600});
+  process.exit(0);
+}
 
 const vite = await createServer({root: 'web', server:{middlewareMode:true}});
 try {

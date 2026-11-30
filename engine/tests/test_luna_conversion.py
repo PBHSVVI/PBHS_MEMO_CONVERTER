@@ -1,7 +1,10 @@
+import pymupdf
+
 from engine.src.memo_engine.canonical import _blocks_from_segments
 from engine.src.memo_engine.corrections import apply_confirmed_corrections
 from engine.src.memo_engine.luna_conversion import (
-    CONVERTER_ISSUE, TEACHER_DECISION, _admission_packet, _exception, _figure_decision, _group_questions,
+    CONVERTER_ISSUE, TEACHER_DECISION, _admission_packet, _exception, _expanded_source, _figure_decision,
+    _group_questions, _schemas,
 )
 from engine.src.memo_engine.semantic import build_semantic_plan
 
@@ -46,6 +49,23 @@ def test_figure_replacement_requires_independent_approval_of_the_revised_bounds(
     assert _figure_decision(draft, review, lambda: {"review": {"decision": "rejected"}, "figure_verified": True}) == (
         [75, 200, 450, 850], False,
     )
+
+
+def test_shared_parent_figure_has_no_mark_scheme_and_expansion_excludes_adjacent_labels():
+    schema = _schemas(["8.2.1"], ["8.2"])
+    assert set(schema["primary"]["properties"]["8.2"]["properties"]) == {"figure_bounds"}
+    assert set(schema["verification"]["properties"]["8.2"]["properties"]) == {"figure_verified"}
+    with pymupdf.open() as document:
+        page = document.new_page(width=300, height=450)
+        page.draw_line((70, 90), (230, 305))
+        source = document.tobytes()
+    asset = {"page": 1, "question_refs": ["8.2"], "page_bbox": [0, 0, 300, 450],
+             "render_bbox": [0, 90, 300, 300]}
+    sibling = {"source_page": 1, "question_id": "8.2.1", "source_label_bbox": [12, 306, 20, 312]}
+    expanded, image = _expanded_source(source, asset, [sibling])
+    assert expanded["render_bbox"] == [0, 54, 300, 336]
+    assert expanded["owned_bbox"] == [0, 78, 300, 306]
+    assert expanded["size_bytes"] == len(image) and image.startswith(b"\x89PNG")
 
 
 def test_confirmed_source_scheme_replays_without_reclassifying_explicit_accuracy():

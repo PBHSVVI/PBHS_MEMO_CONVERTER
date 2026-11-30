@@ -14,6 +14,7 @@ isolated() (
 )
 cleanup() {
   if [[ -f "$work/edge.pid" ]]; then kill "$(cat "$work/edge.pid")" 2>/dev/null || true; fi
+  if [[ -f "$work/browser-server.pid" ]]; then kill "$(cat "$work/browser-server.pid")" 2>/dev/null || true; fi
   isolated stop --no-backup > "$work/stop.log" 2>&1 || true
 }
 local_credentials() {
@@ -25,24 +26,28 @@ local_credentials() {
 }
 bootstrap_failure() {
   python - "$1" <<'PY'
-import re
 import sys
 from pathlib import Path
 
-log = Path(sys.argv[1]).read_text(errors="replace")
-lines = [line.strip() for line in log.splitlines() if re.search(
-    r"(?i)error\b|failed|invalid|SQLSTATE|denied|no space|unavailable|port is already allocated|not supported", line
-) and not re.search(r"(?i)token|password|apikey|api.?key|authorization|secret|sb_", line)]
-for line in lines[-9:]:
-    print("Private stack bootstrap: " + line[:280])
+log = Path(sys.argv[1]).read_text(errors="replace").casefold()
+for marker, label in {"toomanyrequests": "image registry rate limit", "no space left": "runner storage full",
+                      "port is already allocated": "isolated port occupied", "sqlstate": "database initialization failed"}.items():
+    if marker in log:
+        print("Private stack bootstrap: " + label)
 PY
 }
 case "${1:-initial}" in
   cleanup) if [[ -d "$work/project" ]]; then cleanup; fi; exit 0 ;;
   review)
     local_credentials
-    node acceptance/phase1010/review.mjs
-    if [[ -f "$work/review.json" ]]; then python -m acceptance.phase1010.execute recheck; fi
+    if [[ $(cat "$work/job-status") == needs_review ]]; then
+      python -m acceptance.phase1010.browser review || echo 'Browser review stopped before all review checks completed.'
+      if [[ -f "$work/resume-ready" ]]; then python -m acceptance.phase1010.execute recheck; fi
+    fi
+    if [[ $(cat "$work/job-status") == complete ]]; then
+      python -m acceptance.phase1010.browser download || echo 'Browser download verification did not finish.'
+    fi
+    python -m acceptance.phase1010.execute browser-evidence
     exit 0 ;;
 esac
 
@@ -76,5 +81,15 @@ for attempt in $(seq 1 75); do
   fi
   sleep 2
 done
-node acceptance/phase1010/upload.mjs
+python -m pip install --disable-pip-version-check 'playwright==1.56.0' > "$work/browser-install.log" 2>&1
+python -m playwright install --with-deps chromium >> "$work/browser-install.log" 2>&1
+node acceptance/phase1010/upload.mjs --browser-setup
+VITE_SUPABASE_URL="$MEMO_PHASE1010_LOCAL_URL" VITE_SUPABASE_PUBLISHABLE_KEY="$MEMO_PHASE1010_LOCAL_PUBLIC" \
+  npm run dev --prefix web -- --host 127.0.0.1 --port 5173 --strictPort > "$work/browser-server.log" 2>&1 &
+echo "$!" > "$work/browser-server.pid"
+for attempt in $(seq 1 30); do
+  curl --max-time 2 --fail --silent -o /dev/null http://127.0.0.1:5173/PBHS_MEMO_CONVERTER/teacher-app/ && break
+  sleep 2
+done
+python -m acceptance.phase1010.browser upload
 python -m acceptance.phase1010.execute convert

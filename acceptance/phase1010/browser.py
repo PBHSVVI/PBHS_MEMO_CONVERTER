@@ -1,0 +1,156 @@
+"""Exercise the actual review and upload pages inside the isolated runner."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlparse
+
+from playwright.sync_api import sync_playwright
+
+
+ROOT = "http://127.0.0.1:5173/PBHS_MEMO_CONVERTER/"
+APP = ROOT + "teacher-app/"
+REVIEW = ROOT + "phase7-5-review/"
+WORK = Path(os.environ["MEMO_PHASE1010_WORK"])
+
+
+def signin(page):
+    account = json.loads((WORK / "teacher-session.json").read_bytes())
+    page.goto(APP)
+    page.get_by_label("Email").fill(account["email"])
+    page.get_by_label("Password", exact=True).fill(account["password"])
+    page.get_by_role("button", name="Sign in", exact=True).click()
+    page.get_by_role("button", name="Upload memo", exact=True).wait_for()
+
+
+def setup_review(context):
+    app = Path("docs/phase7-5-review")
+    original = (app / "index.html").read_text(encoding="utf-8")
+    source = re.sub(r"import \{createClient\} from '[^']+supabase-js[^']*';",
+                    "const {createClient}=window.supabase;", original, count=1)
+    source = source.replace('<script type="module">', '<script src="./supabase-isolated.js"></script>\n<script type="module">', 1)
+    connection = os.environ["MEMO_PHASE1010_LOCAL_URL"]
+    if connection != "http://127.0.0.1:54321":
+        raise ValueError("Browser review requires the isolated application")
+    source = re.sub(r"const sb=createClient\('[^']+','[^']+',", lambda _: (
+        f"const sb=createClient({json.dumps(connection)},{json.dumps(os.environ['MEMO_PHASE1010_LOCAL_PUBLIC'])},"
+    ), source, count=1)
+    if ".supabase.co" in source:
+        raise ValueError("Review still contains a production connection")
+
+    def serve_review(route):
+        name = urlparse(route.request.url).path.strip("/").split("/")[-1]
+        if name in ("phase7-5-review", "index.html"):
+            route.fulfill(body=source, content_type="text/html; charset=utf-8")
+        elif name == "supabase-isolated.js":
+            route.fulfill(path="web/node_modules/@supabase/supabase-js/dist/umd/supabase.js", content_type="text/javascript")
+        elif name == "immutable-source-state.js":
+            route.fulfill(path=app / name, content_type="text/javascript")
+        else:
+            route.abort()
+
+    context.route(REVIEW + "**", serve_review)
+
+
+def upload(page):
+    job = os.environ["MEMO_PHASE1010_JOB"]
+    page.add_init_script(script="""(() => {
+        const original = crypto.randomUUID.bind(crypto);
+        crypto.randomUUID = () => /createAndDispatchJob/.test(new Error().stack || '') ? %s : original();
+    })();""" % json.dumps(job))
+    signin(page)
+    print("Browser authenticated to the isolated Teacher App")
+    page.get_by_role("button", name="Upload memo", exact=True).click()
+    page.locator('input[type="file"]').set_input_files({"name": (WORK / "source-name.txt").read_text().strip(),
+                                                       "mimeType": "application/pdf", "buffer": (WORK / "source.pdf").read_bytes()})
+    for name, value in (("Subject", "mathematics"), ("Form", "3"), ("Assessment type", "examination"),
+                        ("Term", "4"), ("Year", "2026"), ("Paper", "1"), ("Time allocation unit", "minutes")):
+        page.get_by_label(re.compile(r"^" + name)).select_option(value)
+    page.get_by_label("Time allocation value").fill("120")
+    print("Browser selected required filing fields")
+    with page.expect_response(lambda r: r.url.endswith("/functions/v1/dispatch-memo") and r.request.method == "POST") as event:
+        page.get_by_role("button", name="Upload and convert").click()
+    if not event.value.ok or event.value.json().get("job_id") != job:
+        raise ValueError("Browser upload was not dispatched for the scoped job")
+    page.screenshot(path=WORK / "browser-upload.png", animations="disabled")
+    (WORK / "upload.json").write_text(json.dumps({"job_id": job, "authenticated": True, "browser": True}), encoding="utf-8")
+    print("Browser uploaded and dispatched the isolated job")
+
+
+def review(page):
+    signin(page)
+    page.get_by_role("button", name=re.compile(r"^My papers")).click()
+    page.get_by_role("tab", name=re.compile(r"^Form 3")).click()
+    page.get_by_role("button", name="Review", exact=True).first.click(timeout=20_000)
+    page.get_by_role("link", name="Review memo").click()
+    page.locator("#review").wait_for()
+    card = page.locator("#decisionCard")
+    if not card.is_visible():
+        page.screenshot(path=WORK / "browser-review-no-decision.png", animations="disabled")
+        return
+    card.locator("h3").wait_for()
+    page.screenshot(path=WORK / "browser-review-desktop.png", animations="disabled", full_page=True)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.screenshot(path=WORK / "browser-review-mobile.png", animations="disabled", full_page=True)
+    authorized = json.loads(base64.b64decode(os.environ["MEMO_PHASE1010_TEACHER_DECISIONS"], validate=True))
+    recorded = []
+    for _ in range(12):
+        title = card.locator("h3").inner_text(timeout=5_000)
+        qid = title.rsplit(" ", 1)[-1]
+        if (qid not in authorized or qid in recorded or
+                not re.search(authorized[qid]["reason_pattern"], card.inner_text(), re.IGNORECASE)):
+            next_review = page.locator("#nextReview")
+            if not next_review.is_enabled() or len(recorded) == len(authorized):
+                break
+            next_review.click()
+            page.wait_for_function("old => document.querySelector('#decisionCard h3')?.textContent !== old", arg=title)
+            continue
+        entry = authorized[qid]
+        page.locator("#editDecision").click()
+        page.locator("#contentSolution").fill("\n".join(entry["solution_lines"]))
+        page.locator("#contentMarking").fill("\n".join(f"{mark['count']}{mark['code']} {mark['descriptor']}"
+                                                       for mark in entry["mark_points"]))
+        page.locator("#submitContent").click()
+        page.locator("#confirm").wait_for()
+        page.screenshot(path=WORK / f"browser-preview-{len(recorded)+1}.png", animations="disabled", full_page=True)
+        page.locator("#confirm").click()
+        recorded.append(qid)
+        page.wait_for_function("() => document.querySelector('#proposalPanel').classList.contains('hide')")
+        if not card.is_visible():
+            break
+    if not recorded:
+        return
+    (WORK / "review.json").write_text(json.dumps({"confirmed": recorded, "browser": True}), encoding="utf-8")
+    if page.locator("#applyBatch").is_visible():
+        with page.expect_response(lambda r: r.url.endswith("/functions/v1/resume-correction") and r.request.method == "POST") as event:
+            page.locator("#applyBatch").click()
+        if not event.value.ok:
+            raise ValueError("Browser recheck request was rejected")
+        (WORK / "resume-ready").touch()
+
+
+def download(page):
+    signin(page)
+    page.get_by_role("button", name=re.compile(r"^My papers")).click()
+    page.get_by_role("button", name=re.compile(r"^Completed")).click()
+    page.get_by_role("tab", name=re.compile(r"^Form 3")).click()
+    page.locator(".paper-card .paper-card__action button").first.click()
+    for label, format in (("Download Word", "docx"), ("Download PDF", "pdf")):
+        with page.expect_download() as event:
+            page.get_by_role("button", name=label, exact=True).click()
+        event.value.save_as(WORK / f"browser-download.{format}")
+
+
+if __name__ == "__main__":
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            context = browser.new_context(viewport={"width": 1360, "height": 920}, accept_downloads=True)
+            setup_review(context)
+            {"upload": upload, "review": review, "download": download}[sys.argv[1]](context.new_page())
+    except Exception as error:
+        print(f"Isolated browser {sys.argv[1]} stopped ({type(error).__name__})")
+        raise SystemExit(1) from None

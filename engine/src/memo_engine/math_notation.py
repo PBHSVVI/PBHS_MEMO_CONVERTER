@@ -6,7 +6,7 @@ from typing import Any
 
 SUPPORTED_LATEX_COMMANDS = frozenset({
     "leq", "geq", "neq", "in", "notin", "infty", "pm", "times", "cdot",
-    "div", "to", "Rightarrow", "therefore", "theta", "pi", "sigma", "circ",
+    "div", "to", "Rightarrow", "therefore", "theta", "pi", "sigma", "circ", "approx",
     "sum", "int", "prod", "frac", "sqrt", "left", "right", "text", "hat",
     "bar", "vec", "cup", "cap", "setminus",
 })

@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 
 from .guideline_editor import _notation_key
 from .math_notation import normalize_visual_math
-from .mathematical_consistency import CHECKED_FAIL, check_expression
+from .mathematical_consistency import CHECKED_FAIL, check_expression, check_numeric_assignments
 from .primary_guideline import NULL_TEXT, TEXT, _arr, _enum, _obj, fingerprint
 
 
@@ -54,6 +54,25 @@ marking guideline supplied here, including the actual mathematical working, each
 distinct conditions, consequential accuracy, printed total and complete alternative routes. Do
 not draft a replacement. Return approved only if all of these can be verified from the evidence.
 If any substantive uncertainty remains, explain it precisely."""
+
+
+_ALTERNATIVE_LABEL = re.compile(r"(?i)\b(?:or|alternative|another|optional|instead)\b")
+
+
+def _source_routes(routes, allocation):
+    """Combine an explicitly continued equality, without merging alternatives."""
+    if len(routes) == 2 and routes[1]["lines"] and routes[0]["lines"]:
+        left, right = routes
+        first = right["lines"][0]
+        lines = left["lines"] + right["lines"]
+        if ((first["latex"] or first["text"]).lstrip().startswith("=")
+                and "=" in (left["lines"][-1]["latex"] or "")
+                and not _ALTERNATIVE_LABEL.search(right["heading"])
+                and not _ALTERNATIVE_LABEL.match(first["text"].strip())
+                and all(any(line["awards"] for line in part["lines"]) for part in routes)
+                and sum(len(line["awards"]) for line in lines) == allocation):
+            return [{**left, "lines": lines}]
+    return routes
 
 
 def guideline_schema():
@@ -120,7 +139,7 @@ def compile_guideline(draft, packet):
         return None, ["no_complete_method"]
     context = {str(item["question"]) for item in packet["prior_family_context"]}
     routes = []
-    for route in draft["routes"]:
+    for route in _source_routes(draft["routes"], packet["allocation"]):
         working = []
         awards = set()
         count = 0
@@ -162,6 +181,8 @@ def compile_guideline(draft, packet):
             working.append({**line, "text": line["text"].strip() or latex or "", "latex": latex, "awards": line_awards})
         if not working or count != packet["allocation"]:
             issues.add("route_marks_differ_from_print")
+        if any(not check["passed"] for check in check_numeric_assignments([line["latex"] or "" for line in working])):
+            issues.add("mathematical_contradiction")
         routes.append({**route, "lines": working})
     if len({tuple(_notation_key(line["text"]) for line in route["lines"]) for route in routes}) != len(routes):
         issues.add("duplicate_alternative_method")
