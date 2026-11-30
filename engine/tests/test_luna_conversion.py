@@ -1,3 +1,4 @@
+from engine.src.memo_engine.canonical import _blocks_from_segments
 from engine.src.memo_engine.corrections import apply_confirmed_corrections
 from engine.src.memo_engine.luna_conversion import (
     CONVERTER_ISSUE, TEACHER_DECISION, _admission_packet, _exception, _figure_decision, _group_questions,
@@ -68,3 +69,14 @@ def test_confirmed_source_scheme_replays_without_reclassifying_explicit_accuracy
         assert not pending and resolved[0]["semantic_type"] == "accuracy"
     without_clarification, _, _ = apply_confirmed_corrections({**structure, "exceptions": []}, {}, [correction])
     assert len(build_semantic_plan(without_clarification)[1]) == 1
+
+
+def test_confirmed_inline_math_remains_editable_without_promoting_prose():
+    working = [r"y\neq\pm3", r"72\div8", "The first quantity is larger."]
+    segments = [{"text": line, "content_role": "solution_working", "teacher_correction_id": "confirmed"}
+                for line in working]
+    issues = []
+    blocks = _blocks_from_segments("8.2", "A", segments, issues)
+    assert not issues
+    assert [block["type"] for block in blocks] == ["math", "math", "prose"]
+    assert [block["math"]["canonical_latex"] for block in blocks[:2]] == working[:2]

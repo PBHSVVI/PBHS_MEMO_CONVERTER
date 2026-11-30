@@ -1126,8 +1126,10 @@ def _blocks_from_segments(
         if not text or re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,2}\.?", text):
             return
         teacher = bool(segment.get("teacher_correction_id"))
+        infix = re.match(r"^(?:[A-Za-z]|[+-]?\d+(?:[.,]\d+)?)\s*\\([A-Za-z]+)", text) if teacher else None
         typed_math = teacher and (
             TEACHER_INTERVAL.fullmatch(text) or re.fullmatch(r"\$[^$]+\$", text) or text.startswith("\\")
+            or (infix and infix[1] in SUPPORTED_LATEX_COMMANDS)
         )
         if typed_math or _looks_math_like(text):
             try:
