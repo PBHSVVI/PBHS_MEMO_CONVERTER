@@ -119,6 +119,38 @@ def test_layout_merges_same_physical_marks_but_keeps_equal_independent_marks():
     assert [b["value"] for b in layout["blocks"] if b["role"] == "subtotal"] == [4]
 
 
+@pytest.mark.parametrize("reread", [None, "2.1.2", "2.4.2"])
+def test_nested_label_recovery_requires_focused_ocr_agreement(reread):
+    lines = words((100, 40, "QUESTION 2"), (150, 70, "2.1.1 First item"), (150, 530, "(2)"),
+                  (240, 72, "2.4.2 Second item"), (240, 530, "(2)"))
+    pages = [{"page": 1, "width_points": 600, "height_points": 800, "effective_text": ""}]
+    layout = build_pdf_document_map(pages, [(lines, [])], reread_label=lambda block: reread)
+    actual = [item for item in layout["blocks"] if item["role"] == "item"][-1]
+    assert actual["question_id"] == (reread if reread == "2.1.2" else "2.4.2")
+    assert actual.get("initial_ocr_question_id") == ("2.4.2" if reread == "2.1.2" else None)
+
+
+def test_isolated_request_plan_uses_saved_figures_and_reserves_headroom():
+    from engine.src.memo_engine.phase103_replay import _request_plan
+
+    working = "answer_working"
+    figures = [{"question_id": qid, "visual_evidence": [{"kind": "diagram_entry"}],
+                "spatial_visual_groups": [{"reliable": True}]} for qid in ("3.3", "5.1.3", "7.1.1")]
+    questions = figures + [{"question_id": str(qid), "visual_evidence": [{"kind": working}]} for qid in range(12, 44)]
+    questions.append({"question_id": "7.1.2.3", "visual_evidence": []})
+    capacity = {"available_trial_slots": 77, "supervised_worst_case_nusd": 1_706_409_600}
+    plan = _request_plan(questions, capacity)
+    assert plan["visual_questions"] == ["7.1.2.3"]
+    assert plan["marking"] == plan["guideline_verify"] == 36
+    assert plan["maximum_requests"] == 77
+    assert plan["maximum_new_reservation_nusd"] == 1_155_000_000
+    with pytest.raises(ValueError, match="ledger capacity"):
+        _request_plan(questions, {**capacity, "available_trial_slots": 72})
+    questions[-1]["question_id"] = "unexpected"
+    with pytest.raises(ValueError, match="revised plan"):
+        _request_plan(questions, capacity)
+
+
 def test_tsv_pixel_geometry_is_mapped_to_source_page_points():
     line = "level\twidth\theight\tleft\ttop\ttext\n"
     record = line + "1\t1200\t1600\t0\t0\t\n5\t50\t20\t100\t220\t1.3\n"

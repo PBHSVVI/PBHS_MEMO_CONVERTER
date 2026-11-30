@@ -211,7 +211,8 @@ def _with_repairs(draft: dict, outcome: dict) -> dict | None:
 
 def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
                      load_crop: Callable[[str], bytes], verifier: Callable | None,
-                     cached: dict | None = None, checkpoint: Callable | None = None) -> dict:
+                     cached: dict | None = None, checkpoint: Callable | None = None,
+                     max_calls: int = MAX_VERIFICATION_CALLS, max_repairs: int = MAX_REPAIRS) -> dict:
     """Admit constructed marks only after a separate image-based QA pass."""
     cached_by_key = (cached or {}).get("items", {}) if (cached or {}).get("version") == VERSION else {}
     audit = {"version": VERSION, "items": {}, "summary": {}}
@@ -273,7 +274,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
 
             def assess(packet):
                 nonlocal provider_unavailable
-                if summaries["verification_attempts"] >= MAX_VERIFICATION_CALLS:
+                if summaries["verification_attempts"] >= max_calls:
                     return {"decision": "insufficient", "reason": "The bounded source verification pass is complete."}
                 summaries["verification_attempts"] += 1
                 try:
@@ -290,7 +291,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
             if "verification" not in record:
                 record["verification"] = assess(draft)
             first = record["verification"]
-            if first["decision"] == "repairable" and verifier and summaries["repair_attempts"] < MAX_REPAIRS:
+            if first["decision"] == "repairable" and verifier and summaries["repair_attempts"] < max_repairs:
                 changed = _with_repairs(draft, first)
                 if changed:
                     summaries["repair_attempts"] += 1

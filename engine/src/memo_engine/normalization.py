@@ -511,6 +511,23 @@ def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
     ocr_used = 0
     ocr_engine: str | None = None
 
+    def reread_label(block: dict) -> str | None:
+        page = document[block["page"] - 1]
+        x0, y0, x1, y1 = block["bbox"]
+        clip = fitz.Rect(x0 - 4, y0 - 4, x1 + 4, y1 + 4) & page.rect
+        raster = page.get_pixmap(matrix=fitz.Matrix(6, 6), clip=clip, alpha=False).tobytes("png")
+        values = []
+        for mode in ("7", "13"):
+            process = subprocess.run(
+                [shutil.which("tesseract"), "stdin", "stdout", "-l", "eng", "--psm", mode,
+                 "-c", "tessedit_char_whitelist=0123456789."],
+                input=raster, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=15,
+            )
+            if process.returncode:
+                return None
+            values.append(process.stdout.decode("utf-8", errors="replace").strip())
+        return values[0] if values[0] == values[1] else None
+
     try:
         for index in range(document.page_count):
             page = document.load_page(index)
@@ -573,12 +590,12 @@ def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
                     **screen_pdf_page(page, digital_text),
                 }
             )
+        document_map = build_pdf_document_map(pages, layouts, reread_label=reread_label) if ocr_attempted else None
     finally:
         document.close()
 
     apply_document_visual_escalation(pages)
 
-    document_map = build_pdf_document_map(pages, layouts) if ocr_attempted else None
     return {
         "kind": "pdf",
         "pages": pages,

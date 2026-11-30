@@ -6,7 +6,7 @@ import csv
 import hashlib
 import io
 import re
-from typing import Any
+from typing import Any, Callable
 
 _HEADING = re.compile(
     r"^QUESTION\s+(\d{1,2})(\s*\(?CONT(?:INUED|['’]?D)\)?)?\s*[.:-]?\s*(?:\[\d{1,3}\])?$",
@@ -184,7 +184,33 @@ def _identify_continued_headings(blocks: list[dict]) -> None:
         heading = block["question_id"]
 
 
-def build_pdf_document_map(pages: list[dict], layouts: list[tuple[list[dict], list[dict]]]) -> dict | None:
+def _reread_discontinuous_labels(blocks: list[dict], reread: Callable[[dict], str | None]) -> None:
+    previous = None
+    for block in blocks:
+        if block["role"] in {"heading", "subtotal"}:
+            previous = None
+        if block["role"] != "item":
+            continue
+        printed = block["question_id"]
+        parts = printed.split(".")
+        if previous and previous["page"] == block["page"]:
+            preceding = previous["question_id"].split(".")
+            if (len(parts) == len(preceding) >= 3 and parts[0] == preceding[0]
+                    and parts[:-1] != preceding[:-1] and int(parts[-1]) == int(preceding[-1]) + 1
+                    and abs(block["bbox"][0] - previous["bbox"][0]) <= 12):
+                verified = reread(block)
+                expected = ".".join([*preceding[:-1], parts[-1]])
+                if verified == expected:
+                    block["initial_ocr_question_id"] = printed
+                    block["question_id"] = verified
+                    block["text"] = verified + block["text"][len(printed):]
+        previous = block
+
+
+def build_pdf_document_map(
+    pages: list[dict], layouts: list[tuple[list[dict], list[dict]]],
+    *, reread_label: Callable[[dict], str | None] | None = None,
+) -> dict | None:
     inventories = []
     for page, (words, alternate_words) in zip(pages, layouts, strict=True):
         bounds = [0.0, 0.0, page["width_points"], page["height_points"]]
@@ -226,6 +252,8 @@ def build_pdf_document_map(pages: list[dict], layouts: list[tuple[list[dict], li
     if not any(block.get("question_id") for block in blocks):
         return None
     blocks.sort(key=lambda b: (b["logical_page"], b["bbox"][1]))
+    if reread_label:
+        _reread_discontinuous_labels(blocks, reread_label)
     if use_printed_order:
         _identify_continued_headings(blocks)
     active_heading = None

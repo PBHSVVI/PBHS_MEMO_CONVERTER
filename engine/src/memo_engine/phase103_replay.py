@@ -5,10 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import tempfile
+import time
 from collections import Counter
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID
 
+from .ai_router import ProviderError
 from .canonical import build_canonical_memo
 from .guideline_verification import verify_guideline
 from .http import SupabaseRest
@@ -16,11 +21,26 @@ from .ingestion import ingest_bytes, validate_source_path
 from .luna_trial import AUTHORIZATION_ENV, BINDING_PATH, LunaTrial
 from .marking_interpretation import interpret_marking
 from .normalization import normalize_source
-from .openai_credit import BUCKET, PBHS_URL, reconcile_ledger
+from .openai_adapter import OpenAIInterpreter
+from .openai_credit import (
+    BUCKET, CUMULATIVE_CEILING_NUSD, PBHS_URL, TRIAL_SLOT_CEILING_NUSD, CreditLedger, reconcile_ledger,
+)
 from .phase7_5 import enrich_structure_phase7_5
+from .provider_fabric import (
+    PRIVACY_SCHOOL_PRIVATE, TASK_VISUAL_INTERPRETATION, ProviderTaskRequest, default_provider_registry,
+)
+from .renderer import render_outputs
 from .semantic import interpret_semantics
 from .structure import extract_structure
-from .visual_evidence import bind_scanned_pdf_evidence, fuse_visual_evidence, visual_cache_is_complete
+from .visual_evidence import (
+    _vision_schema, bind_scanned_pdf_evidence, ensure_visual_evidence_ids,
+    fuse_visual_evidence, validate_visual_response, visual_cache_is_complete, visual_system_prompt,
+)
+
+
+FIGURE_TARGETS = frozenset({"3.3", "5.1.3", "7.1.1"})
+VISUAL_TARGETS = FIGURE_TARGETS | {"7.1.2.3"}
+SOLUTION_KINDS = {"answer", "answer_working", "diagram_entry"}
 
 
 def _offline_semantic(*args, **kwargs):
@@ -32,7 +52,72 @@ def _count_corrections(db: SupabaseRest, job_id: str) -> int:
     return len(rows)
 
 
-def replay(db: SupabaseRest, trial: LunaTrial, progress) -> dict:
+def _request_plan(questions: list[dict], capacity: dict) -> dict:
+    targets = sorted(q["question_id"] for q in questions if (
+        not any(e["kind"] in SOLUTION_KINDS for e in q.get("visual_evidence", []))
+        or (q["question_id"] in FIGURE_TARGETS and not q.get("spatial_visual_groups"))
+    ))
+    if not set(targets) <= VISUAL_TARGETS:
+        raise ValueError("Additional recognition regions require a revised plan")
+    requests = len(targets) + 2 * len(questions)
+    available = capacity["available_trial_slots"]
+    if requests > available or capacity["supervised_worst_case_nusd"] > CUMULATIVE_CEILING_NUSD:
+        raise ValueError("The proposed calls exceed the authorised ledger capacity")
+    extras = min(4, available - requests)
+    repairs = extras // 2
+    return {
+        "visual_questions": targets, "marking": len(questions), "guideline_verify": len(questions),
+        "repairs": repairs, "semantic": extras - repairs,
+        "maximum_requests": requests + extras,
+        "maximum_new_reservation_nusd": (requests + extras) * TRIAL_SLOT_CEILING_NUSD,
+        "available_trial_slots": available,
+    }
+
+
+def _recognise_crop(interpreter, question: dict, asset: dict, crop: bytes, source_digest: str) -> dict:
+    qid, page, path = question["question_id"], asset["page"], asset["path"]
+    digest = hashlib.sha256(crop).hexdigest()
+    if digest != asset["sha256"]:
+        raise ValueError("Focused crop differs from its source evidence")
+    request = ProviderTaskRequest(
+        task_type=TASK_VISUAL_INTERPRETATION, region_id=path,
+        current_question_owner=qid, source_question=qid, source_page=page,
+        source_digest=source_digest, crop_digest=digest, crop_bytes=crop, crop_mime_type="image/png",
+        interpretation_schema_version="1.0", task_prompt_version="visual-evidence-v1",
+        privacy_classification=PRIVACY_SCHOOL_PRIVATE,
+        prompt=visual_system_prompt() + "\nRead only the source question and visible working in this focused crop. "
+        f"The printed anchor is {qid}. Never complete an absent step or invent a mark. "
+        "Distinguish a candidate answer, working and teacher annotation. Transcribe every visible "
+        "given and response symbol exactly and keep the original diagram relationships.",
+        response_schema=_vision_schema(page),
+    )
+    spec = default_provider_registry(interpreter.env)["openai"]
+    result = interpreter.visual(request, spec, time.monotonic() + 75, 1, time.monotonic)
+    return validate_visual_response(
+        {**result.normalized_result, "provider": result.provider_id, "model": result.model_id},
+        {**asset, "asset_path": path, "printed_text": question.get("source_line") or ""},
+    )
+
+
+def _render_private(db: SupabaseRest, prefix: str, canonical: dict, source: bytes, crops: list[dict]) -> dict:
+    by_digest = {item["sha256"]: item["data"] for item in crops}
+    supplemental = {item["asset_id"]: (by_digest[item["sha256"]], item["mime_type"])
+                    for item in canonical["source"]["assets"] if item.get("storage_path")}
+    with tempfile.TemporaryDirectory() as target:
+        folder = Path(target)
+        validation = render_outputs(canonical, source, folder, supplemental_assets=supplemental)
+        for name, mime in (
+            ("memo.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            ("memo.pdf", "application/pdf"),
+        ):
+            db.upload_object(BUCKET, f"{prefix}/{name}", (folder / name).read_bytes(),
+                             content_type=mime, upsert=False)
+    return {"pages": validation["page_count"], "docx_preflight": validation["docx_preflight"]["passed"],
+            "pdf_preflight": validation["pdf_preflight"]["passed"],
+            "native_math": validation["docx_preflight"].get("native_math_elements")}
+
+
+def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False) -> dict:
     progress("authorisation")
     if db.base != PBHS_URL:
         raise ValueError("Unexpected storage project")
@@ -79,16 +164,93 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress) -> dict:
     visual, crops = bind_scanned_pdf_evidence(source, normalized, saved)
     crop_bytes = {row["path"]: row["data"] for row in crops}
     structure = fuse_visual_evidence(structure, visual)
+    started_counts = Counter()
+    original_ledger = reconcile_ledger(db)
+    request_plan: dict = {}
+    interpreter = marking_callback = verification_callback = None
+    semantic_callback = _offline_semantic
+    progress_checkpoint = verification_checkpoint = None
+    private_prefix = ""
+    output = None
+    if targeted:
+        progress("plan")
+        trial.require_source(db, job, hashlib.sha256(source).hexdigest(), now=datetime.now(UTC))
+        scored = [q for q in structure["questions"] if not q["context_only"]]
+        if (len(scored) != 36 or any(type(q.get("printed_marks")) is not int for q in scored)
+                or sum(q["printed_marks"] for q in scored) != 100
+                or not any(q["question_id"] == "3.1.2" for q in scored)
+                or structure_summary["categories"]):
+            raise ValueError("Corrected source structure did not pass the trial plan guard")
+        request_plan = _request_plan(scored, original_ledger)
+        progress("request_plan", request_plan)
+        run_id = os.environ["GITHUB_RUN_ID"]
+        if not re.fullmatch(r"\d{1,20}", run_id) or os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+            raise ValueError("Paid replay can only run once per authorised dispatch")
+        # Private owner-only comparison namespace outside every live memo job prefix.
+        private_prefix = f"{trial.owner_id}/phase103-comparisons/{run_id}"
+        interpreter = OpenAIInterpreter(
+            CreditLedger(db, bound_trial_job_id=job_id),
+            {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id},
+            job_id=job_id,
+        )
+
+        def bounded(stage, limit, delegate):
+            def call(*args, **kwargs):
+                trial.require_active(datetime.now(UTC))
+                if started_counts[stage] >= limit or sum(started_counts.values()) >= request_plan["maximum_requests"]:
+                    raise ProviderError("OPENAI_REQUEST_BUDGET_EXCEEDED", "The isolated replay plan has no remaining requests.")
+                started_counts[stage] += 1
+                progress("provider_attempt", {"stage": stage, "number": started_counts[stage]})
+                return delegate(*args, **kwargs)
+            return call
+
+        read_crop = bounded("visual", len(request_plan["visual_questions"]), _recognise_crop)
+        marking_callback = bounded("marking", request_plan["marking"], interpreter.marking)
+        verification_callback = bounded("guideline_verify", request_plan["guideline_verify"] + request_plan["repairs"],
+                                        interpreter.verify_guideline)
+        semantic_callback = bounded("semantic", request_plan["semantic"], interpreter.semantic)
+        assets = {item["path"]: item for item in visual["assets"]}
+        if request_plan["visual_questions"]:
+            for question in scored:
+                if question["question_id"] not in request_plan["visual_questions"]:
+                    continue
+                path = question["source_region_asset"]
+                reading = read_crop(interpreter, question, assets[path], crop_bytes[path], trial.source_sha256)
+                # A reread supplements exact source evidence without replacing the original.
+                visual["evidence"].extend(reading["evidence"])
+                visual["mark_changes"].extend(reading["mark_changes"])
+                ensure_visual_evidence_ids(visual["evidence"])
+                db.upload_json(BUCKET, f"{private_prefix}/evidence/{question['question_id']}.json",
+                               reading, upsert=False)
+            structure = fuse_visual_evidence(
+                enrich_structure_phase7_5(extract_structure(normalized), normalized), visual,
+            )
+        def progress_checkpoint(record):
+            db.upload_json(BUCKET, f"{private_prefix}/marking-checkpoint.json", record)
+
+        def verification_checkpoint(record):
+            db.upload_json(BUCKET, f"{private_prefix}/verification-checkpoint.json", record)
+
     progress("marking_replay")
     marked, marking = interpret_marking(
         structure, normalized, visual, cached=stored["marking_interpretation"],
+        interpreter=marking_callback, progress=progress_checkpoint,
     )
+    verify_caps = ({"max_calls": request_plan["guideline_verify"] + request_plan["repairs"],
+                    "max_repairs": request_plan["repairs"]} if targeted else {})
     verification = verify_guideline(
         marked, normalized, visual, load_crop=crop_bytes.__getitem__,
-        verifier=None, cached=stored["guideline_verification"],
+        verifier=verification_callback, cached=stored["guideline_verification"],
+        checkpoint=verification_checkpoint, **verify_caps,
     )
-    semantic = interpret_semantics(marked, classifier=_offline_semantic)
+    semantic = interpret_semantics(marked, classifier=semantic_callback)
     canonical, validation, _ = build_canonical_memo(job, ingestion, normalized, marked, semantic, source)
+    if targeted:
+        db.upload_json(BUCKET, f"{private_prefix}/canonical.json", canonical, upsert=False)
+        db.upload_json(BUCKET, f"{private_prefix}/validation.json", validation, upsert=False)
+        if canonical["status"] == "render_ready" and validation["passed"]:
+            progress("private_render")
+            output = _render_private(db, private_prefix, canonical, source, crops)
     progress("reconcile")
     ledger = reconcile_ledger(db)
     if db.get_job(job_id) != job or _count_corrections(db, job_id):
@@ -127,7 +289,15 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress) -> dict:
         "verification": verification["summary"],
         "observations": observations,
         "exception_categories": dict(Counter(e["category"] for e in canonical["exceptions"])),
-        "new_inference_requests": 0,
+        "new_inference_requests": ledger["trial_reservations"] - original_ledger["trial_reservations"],
+        "new_input_tokens": ledger["trial_input_tokens"] - original_ledger["trial_input_tokens"],
+        "new_output_tokens": ledger["trial_output_tokens"] - original_ledger["trial_output_tokens"],
+        "new_priced_nusd": ledger["trial_priced_nusd"] - original_ledger["trial_priced_nusd"],
+        "requested_by_stage": dict(started_counts),
+        "request_plan": request_plan,
+        "private_render": output,
+        "remaining_review": sorted({(e["category"], str(e.get("affected_id") or "document"))
+                                    for e in canonical["exceptions"]}),
         "trial_active": trial.not_before <= datetime.now(UTC) <= trial.expires_at,
         "available_trial_slots": ledger["available_trial_slots"],
         "priced_nusd": ledger["priced_nusd"],
@@ -146,7 +316,7 @@ def main() -> int:
 
     try:
         trial = LunaTrial.parse(os.environ.get(AUTHORIZATION_ENV, ""))
-        report = replay(SupabaseRest(), trial, progress)
+        report = replay(SupabaseRest(), trial, progress, targeted=os.environ.get("PHASE103_MODE") == "targeted")
         progress("report", report)
         return 0
     except Exception as error:
