@@ -182,7 +182,7 @@ jobs:
           MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
           MEMO_PHASE108_GOLD_EXAMPLES: ${{ secrets.MEMO_PHASE108_GOLD_EXAMPLES }}
           MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
-          MEMO_PHASE1010_JOB: ${{ vars.MEMO_PHASE1010_JOB }}
+          MEMO_PHASE1010_JOB: ${{ secrets.MEMO_PHASE1010_JOB }}
         run: bash acceptance/phase1010/run.sh
       - name: Exercise confirmed owner decisions only after the autonomous result is frozen
         if: inputs.phase107_mode == 'autonomous'
@@ -198,13 +198,13 @@ jobs:
           MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
           MEMO_PHASE108_GOLD_EXAMPLES: ${{ secrets.MEMO_PHASE108_GOLD_EXAMPLES }}
           MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
-          MEMO_PHASE1010_JOB: ${{ vars.MEMO_PHASE1010_JOB }}
+          MEMO_PHASE1010_JOB: ${{ secrets.MEMO_PHASE1010_JOB }}
           MEMO_PHASE1010_TEACHER_DECISIONS: ${{ secrets.MEMO_PHASE1010_TEACHER_DECISIONS }}
         run: bash acceptance/phase1010/run.sh review
       - name: Stop the isolated project
         if: always() && inputs.phase107_mode == 'autonomous'
         env:
-          MEMO_PHASE1010_JOB: ${{ vars.MEMO_PHASE1010_JOB }}
+          MEMO_PHASE1010_JOB: ${{ secrets.MEMO_PHASE1010_JOB }}
         run: bash acceptance/phase1010/run.sh cleanup
 
   ledger:

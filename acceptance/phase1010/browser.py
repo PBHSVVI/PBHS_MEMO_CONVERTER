@@ -147,7 +147,7 @@ def download(page):
 if __name__ == "__main__":
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
+            browser = playwright.chromium.launch(channel="chrome")
             context = browser.new_context(viewport={"width": 1360, "height": 920}, accept_downloads=True)
             setup_review(context)
             {"upload": upload, "review": review, "download": download}[sys.argv[1]](context.new_page())

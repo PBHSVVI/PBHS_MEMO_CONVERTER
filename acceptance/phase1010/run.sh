@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+stage=bootstrap
+trap 'printf "Isolated qualification stopped during %s\n" "$stage"' ERR
 [[ "${GITHUB_RUN_ATTEMPT:-}" == 1 && "${MEMO_PHASE1010_JOB:-}" =~ ^[a-f0-9-]{36}$ ]]
 export MEMO_PHASE1010_WORK="$RUNNER_TEMP/phase1010"
 work="$MEMO_PHASE1010_WORK"
@@ -52,8 +54,10 @@ case "${1:-initial}" in
 esac
 
 mkdir "$work"
+stage=source-verification
 python -m acceptance.phase1010.isolate "$work/project"
 python -m acceptance.phase1010.execute source
+stage=supabase-startup
 if ! isolated start -x studio,imgproxy,realtime,logflare,vector,postgres-meta,supavisor,edge-runtime > "$work/start.log" 2>&1; then
   bootstrap_failure "$work/start.log"
   echo 'Isolated Supabase did not initialise.'
@@ -69,7 +73,9 @@ local_credentials
 } > "$work/edge.env"
 isolated functions serve --env-file "$work/edge.env" > "$work/edge.log" 2>&1 < /dev/null &
 echo "$!" > "$work/edge.pid"
+stage=frontend-dependencies
 npm ci --prefix web --no-audit --no-fund > "$work/web-install.log" 2>&1
+stage=dispatch-preflight
 for attempt in $(seq 1 75); do
   [[ $(curl --max-time 4 -s -o /dev/null -w '%{http_code}' -X OPTIONS \
     -H 'Origin: http://127.0.0.1:5173' -H 'Access-Control-Request-Method: POST' \
@@ -81,8 +87,10 @@ for attempt in $(seq 1 75); do
   fi
   sleep 2
 done
+stage=browser-tooling
 python -m pip install --disable-pip-version-check 'playwright==1.56.0' > "$work/browser-install.log" 2>&1
-python -m playwright install --with-deps chromium >> "$work/browser-install.log" 2>&1
+command -v google-chrome > /dev/null
+stage=browser-authentication
 node acceptance/phase1010/upload.mjs --browser-setup
 VITE_SUPABASE_URL="$MEMO_PHASE1010_LOCAL_URL" VITE_SUPABASE_PUBLISHABLE_KEY="$MEMO_PHASE1010_LOCAL_PUBLIC" \
   npm run dev --prefix web -- --host 127.0.0.1 --port 5173 --strictPort > "$work/browser-server.log" 2>&1 &
@@ -91,5 +99,7 @@ for attempt in $(seq 1 30); do
   curl --max-time 2 --fail --silent -o /dev/null http://127.0.0.1:5173/PBHS_MEMO_CONVERTER/teacher-app/ && break
   sleep 2
 done
+stage=browser-upload
 python -m acceptance.phase1010.browser upload
+stage=worker-conversion
 python -m acceptance.phase1010.execute convert
