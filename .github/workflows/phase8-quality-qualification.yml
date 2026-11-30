@@ -36,7 +36,7 @@ on:
       phase107_mode:
         description: Isolated Phase 10.7 HTTPS ledger verification or approved single experiment
         type: choice
-        options: ['off', 'connection', 'representative']
+        options: ['off', 'connection', 'representative', 'evidence']
         default: 'off'
 
 permissions:
@@ -84,7 +84,16 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq tesseract-ocr
           fi
+      - name: Package the saved private comparison
+        if: inputs.phase107_mode == 'evidence'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+          MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
+        run: python -m acceptance.phase108.evidence
       - name: Verify the restricted HTTPS balance before inference
+        if: inputs.phase107_mode == 'connection' || inputs.phase107_mode == 'representative'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
