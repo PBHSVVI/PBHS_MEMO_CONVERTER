@@ -9,6 +9,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from docx import Document
+from docx.oxml import OxmlElement
 from docx.shared import Inches, Pt
 from PIL import Image
 
@@ -43,6 +44,9 @@ def _write_guideline(document, draft, bank):
         _set_table_fixed(table, [5350, 4450])
         table.rows[0].cells[0].text = "Working"
         table.rows[0].cells[1].text = "Marking guideline"
+        table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+        for cell in table.rows[0].cells:
+            cell.paragraphs[0].paragraph_format.keep_with_next = True
         for line in route["lines"]:
             cells = table.add_row().cells
             paragraph = cells[0].paragraphs[0]
@@ -95,6 +99,7 @@ def comparison(rows, crops, *, rechecked=False):
     section.left_margin = section.right_margin = Inches(0.68)
     section.top_margin = section.bottom_margin = Inches(0.64)
     document.styles["Normal"].font.size = Pt(10)
+    document.styles["Normal"].paragraph_format.space_after = Pt(4)
     document.core_properties.title = "PBHS Mathematics | Phase 10.8 Qualification Draft"
     header = section.header.paragraphs[0]
     heading = "PBHS MATHEMATICS   |   PRIVATE QUALIFICATION DRAFT"
@@ -124,14 +129,13 @@ def comparison(rows, crops, *, rechecked=False):
         if row["verification"]:
             document.add_heading("Independent verification of the revision", level=3)
             document.add_paragraph(row["verification"]["explanation"])
-        document.add_heading("Final qualification finding", level=2)
         if row["guideline"]:
-            document.add_paragraph(f"{row['printed_marks']} marks independently verified.")
-            if moderation["decision"] == "approved":
-                document.add_paragraph("The final guideline is the proposed memorandum above.")
-            else:
-                document.add_paragraph("The final guideline is the revised memorandum above.")
+            result = document.add_paragraph()
+            result.add_run("Final guideline. ").bold = True
+            stage = "proposal" if moderation["decision"] == "approved" else "moderated revision"
+            result.add_run(f"{row['printed_marks']} marks verified using the {stage} above.")
         else:
+            document.add_heading("Final qualification finding", level=2)
             document.add_paragraph("No new marking guideline admitted.")
             labels = {
                 "moderated_revision_waiting_for_independent_verification": (
