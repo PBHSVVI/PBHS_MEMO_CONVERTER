@@ -1630,7 +1630,11 @@ function renderTeacherDecision(ex,structure,normalized){
   const validScheme=routes.length>0&&routes.every(route=>route.lines.reduce((n,line)=>n+line.awards.length,0)===printed);
   host.innerHTML=`<h3>Check Question ${esc(ex.affected_id)}</h3>${printed==null?'':`<p><b>Printed allocation</b> · ${esc(printed)} marks</p>`}<p>${esc(clarification?.reason||ex.message)}</p>${clarification?.recommendation?`<p>${esc(clarification.recommendation)}</p>`:''}${routes.length?`<b>${clarification.verified_working?'Working checked against the source':'Proposed working'}</b><pre>${esc(working)}</pre><b>Proposed marking</b><pre>${esc(marks)}</pre>`:''}${options.length?`<div id="sourceFigureSelection"><label for="sourceFigureChoice">Figure source</label><select id="sourceFigureChoice">${options.map((option,index)=>`<option value="${index}">${index?'Wider source view':'Focused source view'} · page ${esc(option.page)}</option>`).join('')}</select><p id="sourceFigureHint" aria-live="polite"></p><div id="sourceFigurePreview" style="position:relative"></div></div>`:''}${validScheme||figureOnly?`<button class="primary" id="acceptDecision"${options.length?' disabled':''}>Review this suggestion</button>`:''}${figureOnly?'':'<button class="secondary" id="editDecision">Edit suggestion</button>'}<button class="secondary" id="reviewLater">Review later</button>`;
   if(validScheme||figureOnly)$('#acceptDecision').onclick=teacherAction(button=>submitContent({target:ex.affected_id,questionText:'',solutionLines:solutions,markingText:marks},button));
-  if(!figureOnly)$('#editDecision').onclick=teacherAction(()=>openTeacherEditor('content',{working:solutions.join('\n'),marking:marks}));
+  if(!figureOnly)$('#editDecision').onclick=teacherAction(()=>{
+   manualEditTarget='';manualEditQuestion=null;
+   openTeacherEditor('content',{working:solutions.join('\n'),marking:marks});
+   $('#contentTarget').value=ex.affected_id;$('#contentTarget').readOnly=true;
+  });
   if(options.length)prepareSourceFigurePicker(options,ready=>{const button=$('#acceptDecision');if(button)button.disabled=!ready});
   $('#reviewLater').onclick=teacherAction(skipCurrentReview);
   return;

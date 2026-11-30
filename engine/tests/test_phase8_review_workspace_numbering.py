@@ -194,6 +194,14 @@ def test_content_and_numbering_validation_remain_separate():
     assert "solution_lines" not in numbering
 
 
+def test_edit_source_suggestion_resets_the_previous_manual_target():
+    page = PAGE.read_text(encoding="utf-8")
+    review = page.split("function renderTeacherDecision", 1)[1].split("if(options.length)prepareSourceFigurePicker", 1)[0]
+    edit = review.split("$('#editDecision').onclick=teacherAction", 1)[1]
+    assert "manualEditTarget='';manualEditQuestion=null" in edit
+    assert "$('#contentTarget').value=ex.affected_id;$('#contentTarget').readOnly=true" in edit
+
+
 def test_home_is_persistent_navigation_and_never_signs_out_or_mutates():
     page = PAGE.read_text(encoding="utf-8")
     assert 'id="homeLink"' in page
