@@ -25,6 +25,7 @@ from engine.src.memo_engine.renderer import (
     _extract_pandoc_math_bank,
     _math_bank_markers,
     _math_display_parts,
+    _memo_required_glyphs,
     _pandoc_math_bank,
     _prepare_latex,
     _separate_math_lines,
@@ -319,6 +320,14 @@ class Phase6RendererTests(unittest.TestCase):
                 and run.find(f".//{{{M_NS}}}scr[@{{{M_NS}}}val='double-struck']") is not None
                 for run in equation.findall(f"{{{M_NS}}}r")
             ))
+
+    def test_pdf_expects_glyphs_from_formatted_working_not_its_source_description(self) -> None:
+        canonical = _canonical()
+        block = canonical["questions"][0]["items"][0]["alternatives"][0]["blocks"][0]
+        block["math"].update(source_text="Solve the source inequality x ≥ y.", canonical_latex=r"-3\leq t\leq 2")
+        self.assertEqual(set(_memo_required_glyphs(canonical)), {"−", "≤", "✓"})
+        block["math"]["canonical_latex"] = r"t\geq 2"
+        self.assertEqual(set(_memo_required_glyphs(canonical)), {"≥", "✓"})
 
     def test_q7_2_trigonometric_parentheses_remain_native_math(self) -> None:
         cases = [

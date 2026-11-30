@@ -26,6 +26,7 @@ from docx.shared import Inches, Mm, Pt
 from PIL import Image
 
 from .diagram_presentation import render_binary_tree
+from .math_notation import VISUAL_UNICODE_MATH, latex_commands
 from .presentation import decimal_comma, display_fractions, present_memo
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -34,7 +35,12 @@ M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 RENDERER_VERSION = "phase9.2"
 RENDER_PROFILE = "PBHS_GDE_INTERNAL_V1"
 
-REQUIRED_GLYPHS = "∴≤≥≠±−×÷√∈∪∩∅∞∠⟂∥≅✓"
+REQUIRED_GLYPHS = "∴≤≥≠±−×÷√∈∪∩∅∞∠⟂∥≅ℝ✓"
+TEX_GLYPHS = {
+    **{latex_commands(latex)[0]: glyph for glyph, latex in VISUAL_UNICODE_MATH.items()
+       if glyph in REQUIRED_GLYPHS and glyph != "−"},
+    "sqrt": "√", "emptyset": "∅", "angle": "∠", "parallel": "∥", "cong": "≅",
+}
 
 
 class RenderingError(RuntimeError):
@@ -1290,13 +1296,21 @@ def pdf_page_count(pdf_path: str | Path) -> int:
 
 def _memo_required_glyphs(canonical: dict[str, Any]) -> list[str]:
     visible: list[str] = []
-    for block in _iter_blocks(canonical):
+    for block in _iter_blocks(present_memo(canonical)):
         if block.get("type") in {"prose", "note", "label"}:
             visible.append(str(block.get("text") or ""))
         elif block.get("type") == "math":
-            math = block.get("math") or {}
-            visible.append(str(math.get("source_text") or ""))
-            visible.append(str(math.get("plain_text") or ""))
+            # Only the display parts go into Word. The source transcription can
+            # mention additional symbols while describing the answer.
+            for kind, value in _math_display_parts(block):
+                visible.append(value)
+                if kind == "math":
+                    math_expression = re.sub(r"\\text\{[^{}]*\}", "", value)
+                    visible.extend(TEX_GLYPHS.get(command, "") for command in latex_commands(math_expression))
+                    if "-" in math_expression:
+                        visible.append("−")
+                    if r"\mathbb{R}" in math_expression:
+                        visible.append("ℝ")
     text = "\n".join(visible)
     glyphs = [glyph for glyph in REQUIRED_GLYPHS if glyph in text]
     # Every scored memo renders check marks even when the source did not contain them.
