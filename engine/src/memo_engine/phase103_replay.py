@@ -417,7 +417,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
             copy.deepcopy(marked), normalized, visual, load_crop=crop_bytes.__getitem__,
             verifier=None, cached=stored["guideline_verification"], editor=quality.prepare,
         )
-        if quality_mode == "quality_cached":
+        if quality_mode in {"quality_audit", "quality_cached"}:
             prior_quality = quality.reuse(prepare, os.environ["PHASE105_RESPONSE_RUN"])
             progress("quality_responses_reused", {"count": len(quality.results)})
             run_id = os.environ["GITHUB_RUN_ID"]
@@ -476,6 +476,16 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
     progress("reconcile")
     ledger = reconcile_ledger(db)
+    followup_audit = {}
+    if quality_mode == "quality_audit":
+        from .phase106_recovery import artifact_identity, financial_inventory, saved_gap_report
+
+        finance = financial_inventory(db)
+        gaps = saved_gap_report(quality, verification)
+        progress("phase106_financial_inventory", finance)
+        progress("phase106_saved_gaps", {"items": gaps})
+        progress("phase106_amanda_artifact_identity", artifact_identity(db))
+        followup_audit = {"source_proof_gaps": gaps, "credit_inventory": finance}
     cumulative_nusd = ledger["priced_nusd"]
     worst_nusd = ledger["supervised_worst_case_nusd"]
     if quality_financials:
@@ -544,6 +554,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         "priced_nusd": cumulative_nusd,
         "supervised_worst_case_nusd": worst_nusd,
         "live_job_unchanged": True,
+        **followup_audit,
         **({
             "replay_seconds": round(time.monotonic() - started, 2),
             "quality_financials": quality_financials,
@@ -568,7 +579,7 @@ def main() -> int:
         if mode == "checkpoint_audit":
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
-        elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached"}:
+        elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached", "quality_audit"}:
             report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"],
                             quality_mode=mode if mode.startswith("quality_") else "")
         else:
