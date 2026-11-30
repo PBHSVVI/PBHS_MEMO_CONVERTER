@@ -910,6 +910,7 @@ def _spatial_content(qdata: dict[str, Any]) -> list[dict[str, Any]]:
             "evidence_bbox_union": group.get("evidence_bbox_union"),
             "visual_evidence_ids": group.get("visual_evidence_ids"),
             "rendered_asset_ref": group.get("rendered_asset_ref"),
+            **({"teacher_confirmed_crop": True} if group.get("teacher_confirmed_crop") is True else {}),
         },
     } for group in spatial_groups]
 

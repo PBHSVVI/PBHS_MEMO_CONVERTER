@@ -664,7 +664,9 @@ def _figure_display_crop(image: Image.Image, figure: dict[str, Any]) -> tuple[in
         return None
     x0, y0, x1, y1 = bounds
     scale_x, scale_y = image.width / (x1 - x0), image.height / (y1 - y0)
-    padding = 8
+    # The teacher chose the display frame. Padding could reintroduce the
+    # surrounding source text or moderation marks they excluded.
+    padding = 0 if figure.get("teacher_confirmed_crop") is True else 8
     left = max(x0, owned[0], evidence[0] - padding)
     top = max(y0, owned[1], evidence[1] - padding)
     right = min(x1, owned[2], evidence[2] + padding)

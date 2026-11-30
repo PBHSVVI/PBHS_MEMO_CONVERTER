@@ -179,6 +179,8 @@ def _figure(asset, qid, bounds, *, provider="openai"):
     }], [asset])
     if len(groups) != 1 or not groups[0]["reliable"]:
         raise ValueError("The diagram failed source ownership and geometry validation")
+    if provider == "teacher_confirmed":
+        groups[0]["teacher_confirmed_crop"] = True
     return groups
 
 

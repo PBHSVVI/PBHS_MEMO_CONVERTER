@@ -148,6 +148,7 @@ def test_display_crop_stays_within_confirmed_ownership():
               "crop_bounds": [10, 20, 110, 120], "owned_bbox": [20, 30, 100, 110],
               "evidence_bbox_union": [21, 40, 95, 99]}
     assert _figure_display_crop(image, figure) == (20, 24, 180, 174)
+    assert _figure_display_crop(image, {**figure, "teacher_confirmed_crop": True}) == (22, 40, 170, 158)
     assert _figure_display_crop(image, {**figure, "evidence_bbox_union": [11, 40, 95, 99]}) is None
 
 
