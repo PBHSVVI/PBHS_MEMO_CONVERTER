@@ -25,7 +25,7 @@ API_ROOT = "https://api.openai.com/v1"
 VISUAL_OUTPUT_LIMIT = 6250
 SEMANTIC_OUTPUT_LIMIT = 2048
 GUIDELINE_OUTPUT_LIMIT = 8192
-PRIMARY_OUTPUT_LIMITS = {"primary": 12_288, "moderation": 9_216}
+PRIMARY_OUTPUT_LIMITS = {"primary": 12_288, "moderation": 9_216, "verification": 8_192}
 # Standard, ordinary-context USD per million tokens, expressed as nUSD per token.
 INPUT_RATE, CACHED_RATE, CACHE_WRITE_RATE, OUTPUT_RATE = 100, 10, 125, 500
 
@@ -61,6 +61,8 @@ def _transport_schema(schema: dict[str, Any]) -> dict[str, Any]:
         value["properties"] = {key: _transport_schema(item) for key, item in value["properties"].items()}
     if "items" in value:
         value["items"] = _transport_schema(value["items"])
+    if "anyOf" in value:
+        value["anyOf"] = [_transport_schema(item) for item in value["anyOf"]]
     if isinstance(value.get("type"), list):
         types = value.pop("type")
         return {"anyOf": [{"type": kind, **(value if kind != "null" else {})} for kind in types]}

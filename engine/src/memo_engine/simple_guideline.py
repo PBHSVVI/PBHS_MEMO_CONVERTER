@@ -1,0 +1,207 @@
+"""Source-grounded teacher authoring and independent item moderation."""
+
+from __future__ import annotations
+
+import copy
+import re
+
+from jsonschema import Draft202012Validator
+
+from .guideline_editor import _notation_key
+from .math_notation import normalize_visual_math
+from .mathematical_consistency import CHECKED_FAIL, check_expression
+from .primary_guideline import NULL_TEXT, TEXT, _arr, _enum, _obj, fingerprint
+
+
+VERSION = "readable-source-guideline-v1"
+MAX_GUIDELINE_BYTES = 20_000
+CHECKS = ("working_correct", "source_method_preserved", "award_codes_and_total_correct",
+          "distinct_awards_linked_to_working", "conditions_preserved", "alternatives_preserved")
+
+AUTHOR = """Act as an experienced South African FET Mathematics teacher and DBE/GDE memorandum
+moderator. Read the original source crop. Write the marking guideline you would put in front of
+a colleague. Work all the way to the final answer using the original method. Keep each original
+alternative route complete and repeat shared working where it helps the reader. The supplied GOLD
+examples show how to write the guideline, not what to answer here.
+
+Use one mathematical display per working line, in ordinary LaTeX without display delimiters.
+Keep textual explanations separate. Under the relevant working line put each distinct one-mark
+award and a concise criterion for what earns it. Multiple different awards may sit under one
+source line. Follow printed annotation codes and counts, including repeated A or CA. Do not
+substitute a method mark for a printed accuracy mark. Bind CA to the actual earlier result or
+operation, inside this item or in the supplied preceding question. Keep conditional deductions and
+source notes explicit. CA permits a valid consequential result from an earlier error. Each complete
+route must use the printed allocation. Existing recognition text can help locate evidence, but
+the image and valid mathematics take precedence over an erroneous reading.
+
+Use teacher_decision only for a real source contradiction or discretionary marking choice.
+Explain exactly what must be decided. Use insufficient for unreadable or missing evidence. Do
+not seek a teacher decision for ordinary formatting, a standard marking convention, or a
+transcription that can be resolved from the pixels and preceding mathematical context."""
+
+MODERATOR = """Independently read the original crop and preceding mathematical context before
+assessing the proposed memorandum. Check the actual arithmetic, algebra, visible final answer,
+source method, every printed marking code and allocation, distinct award conditions, consequential
+accuracy and separate complete alternative routes. A technical formatting or transport issue is
+not a mathematical error. If possible correct the draft directly against the original source and
+return a complete readable guideline. State what changed and why. If the draft is already
+correct, return approved. Reserve teacher_decision for a genuinely unresolved source or marking
+choice, with a precise explanation. Do not change the allocation or invent source annotations."""
+
+VERIFY = """Read the original source crop and preceding context independently. Verify the revised
+marking guideline supplied here, including the actual mathematical working, each explicit award,
+distinct conditions, consequential accuracy, printed total and complete alternative routes. Do
+not draft a replacement. Return approved only if all of these can be verified from the evidence.
+If any substantive uncertainty remains, explain it precisely."""
+
+
+def guideline_schema():
+    award = _obj(
+        code=_enum("M", "A", "CA", "F", "S", "R", "AO", "SF"), criterion=TEXT,
+        condition=TEXT, from_questions=_arr(TEXT, 8), source_note=TEXT,
+    )
+    line = _obj(text=TEXT, latex=NULL_TEXT, awards=_arr(award, 8))
+    route = _obj(heading=TEXT, lines=_arr(line, 24))
+    return _obj(decision=_enum("complete", "teacher_decision", "insufficient"),
+                explanation=TEXT, source_notes=_arr(TEXT, 16), routes=_arr(route, 4))
+
+
+def review_schema(*, correction=True):
+    fields = {
+        "decision": _enum(*(["approved", "corrected", "teacher_decision", "insufficient"]
+                            if correction else ["approved", "teacher_decision", "insufficient", "rejected"])),
+        "explanation": TEXT,
+        **{name: {"type": "boolean"} for name in CHECKS},
+    }
+    if correction:
+        fields["revision"] = {"anyOf": [guideline_schema(), {"type": "null"}]}
+    return _obj(**fields)
+
+
+def display_latex(value):
+    if not value:
+        return None
+    value = value.strip().removeprefix(r"\(").removesuffix(r"\)").strip("$").strip()
+    value = re.sub(r"\\(?:dfrac|tfrac)\b", lambda _: r"\frac", value)
+    value = re.sub(r"\\longrightarrow\b", lambda _: r"\to", value)
+    value = re.sub(r"\\(?:displaystyle|textstyle|quad|qquad)\b", " ", value)
+    value = re.sub(r"\\[,;:!]", " ", value)
+    value = re.sub(r"\\(?:Bigg|bigg|Big|big)(?:l|r)?(?=[()\[\]\\])", "", value)
+    normalized, error = normalize_visual_math(value)
+    return normalized if normalized and not error else None
+
+
+def compile_guideline(draft, packet):
+    """Derive evidence IDs and award rows from the teacher-readable line structure."""
+    if not Draft202012Validator(guideline_schema()).is_valid(draft):
+        return None, ["guideline_schema_invalid"]
+    if draft["decision"] != "complete":
+        return None, [draft["decision"]]
+    issues = set()
+    if not draft["routes"]:
+        return None, ["no_complete_method"]
+    context = {str(item["question"]) for item in packet["prior_family_context"]}
+    routes = []
+    for route in draft["routes"]:
+        working = []
+        awards = set()
+        count = 0
+        for line in route["lines"]:
+            if not line["text"].strip():
+                issues.add("empty_working")
+            latex = display_latex(line["latex"])
+            if line["latex"] and not latex:
+                issues.add("unsupported_mathematical_notation")
+            if latex and check_expression(latex)[0]["status"] == CHECKED_FAIL:
+                issues.add("mathematical_contradiction")
+            for award in line["awards"]:
+                key = award["code"], _notation_key(award["criterion"])
+                if not key[1] or key in awards:
+                    issues.add("empty_or_duplicate_award")
+                awards.add(key)
+                if set(award["from_questions"]) - context:
+                    issues.add("ca_question_outside_source_context")
+                if award["code"] == "CA" and not award["condition"].strip():
+                    issues.add("missing_ca_basis")
+                if award["code"] in {"AO", "SF"} and not re.match(
+                    rf"(?i)^\s*(?:\d+\s*)?{award['code']}\b", award["source_note"],
+                ):
+                    issues.add("source_only_code_without_explicit_note")
+                count += 1
+            working.append({**line, "latex": latex})
+        if not working or count != packet["allocation"]:
+            issues.add("route_marks_differ_from_print")
+        routes.append({**route, "lines": working})
+    if len({tuple(_notation_key(line["text"]) for line in route["lines"]) for route in routes}) != len(routes):
+        issues.add("duplicate_alternative_method")
+    return ({**draft, "routes": routes} if not issues else None), sorted(issues)
+
+
+def evaluate(draft, moderate, verify, packet):
+    # The moderator reads the draft and source before any technical admission check.
+    review = moderate(draft)
+    result = {"primary": draft, "moderation": review, "verification": None, "guideline": None}
+    if review["decision"] not in {"approved", "corrected"}:
+        return {**result, "issues": [review["decision"]]}
+    if not all(review[name] for name in CHECKS):
+        return {**result, "issues": ["moderation_checks_incomplete"]}
+    if (review["decision"] == "corrected") != (review["revision"] is not None):
+        return {**result, "issues": ["moderation_revision_missing_or_unexpected"]}
+    proposed = review["revision"] or draft
+    guideline, issues = compile_guideline(proposed, packet)
+    if issues:
+        return {**result, "issues": issues}
+    if review["revision"] is not None:
+        primary, _ = compile_guideline(draft, packet)
+        def content(d):
+            return (d["source_notes"], [[(line["latex"] or _notation_key(line["text"]), line["awards"])
+                                         for line in route["lines"]] for route in d["routes"]])
+        if not primary or content(primary) != content(guideline):
+            verdict = verify(guideline)
+            result["verification"] = verdict
+            if verdict["decision"] != "approved" or not all(verdict[name] for name in CHECKS):
+                return {**result, "issues": ["independent_revision_not_verified"]}
+    return {**result, "issues": [], "guideline": guideline}
+
+
+def project(question, packet, guideline, evidence):
+    """Attach source references after independently moderated admission."""
+    target = copy.deepcopy(question)
+    if (str(target["question_id"]) != packet["question"] or target["printed_marks"] != packet["allocation"]
+            or target.get("content_override") or target.get("teacher_marking_text") or target.get("mark_points")):
+        raise ValueError("Existing source or teacher marking requires reconciliation")
+    if target.get("spatial_visual_groups"):
+        raise ValueError("The qualification requires verified figure attachment first")
+    proof = fingerprint(evidence)
+    source_ref = {"file_id": "source_1", "page": target["source_page"]}
+    target["visual_solution_segments"], target["primary_source_routes"] = [], []
+    for route_index, route in enumerate(guideline["routes"]):
+        route_ids = []
+        for line_index, line in enumerate(route["lines"]):
+            identifier = fingerprint([proof, route_index, line_index])[:20]
+            route_ids.append(identifier)
+            target["visual_solution_segments"].append({
+                "text": line["latex"] or line["text"], "canonical_latex": line["latex"],
+                "raw_transcription": line["text"], "source_ref": source_ref,
+                "rendered_asset_ref": target["source_region_asset"], "confidence": 1.0,
+                "evidence_order": len(target["visual_solution_segments"]), "interpretation_evidence_id": identifier,
+            })
+            for award_index, award in enumerate(line["awards"]):
+                description = award["criterion"]
+                if award["condition"]:
+                    description += f" ({award['condition']})"
+                for source_question in dict.fromkeys(award["from_questions"]):
+                    description += f" (CA from {source_question})"
+                target["mark_points"].append({
+                    "count": 1, "code": award["code"], "descriptor": description, "alternative": route_index,
+                    "criterion_id": fingerprint([identifier, award_index])[:20], "notation": "constructed_verified",
+                    "verification_id": proof, "source_refs": [source_ref], "source": award["source_note"],
+                    "solution_evidence_ids": [identifier],
+                    "primary_source_annotations": [award["source_note"]] if award["source_note"] else [],
+                })
+        target["primary_source_routes"].append(route_ids)
+    target["primary_source_proof"] = {"proposal_digest": proof, "crop_sha256": packet["crop_sha256"],
+                                      "moderation_digest": fingerprint(evidence["moderation"])}
+    target["computed_shorthand_marks"] = packet["allocation"]
+    target["mark_calculation_mode"] = "alternative_max" if len(guideline["routes"]) > 1 else "sum"
+    return target

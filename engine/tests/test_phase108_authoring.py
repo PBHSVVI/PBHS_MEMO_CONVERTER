@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+import copy
+
+from engine.src.memo_engine.simple_guideline import CHECKS, compile_guideline, evaluate, project
+
+
+PACKET = {"question": "8.3", "allocation": 2, "crop_sha256": "digest",
+          "prior_family_context": [{"question": "8.1"}, {"question": "8.2"}]}
+
+
+def guideline():
+    return {
+        "decision": "complete", "explanation": "", "source_notes": [],
+        "routes": [{"heading": "Original method", "lines": [{
+            "text": "x = 2 or x = 3", "latex": r"x=2\quad\text{or}\quad x=3",
+            "awards": [
+                {"code": "A", "criterion": "Correct first solution", "condition": "",
+                 "from_questions": [], "source_note": ""},
+                {"code": "CA", "criterion": "Correct second solution", "condition": "Follow through from earlier roots.",
+                 "from_questions": ["8.1", "8.2"], "source_note": "CA"},
+            ],
+        }]}],
+    }
+
+
+def review(revision=None):
+    return {"decision": "corrected" if revision else "approved", "explanation": "",
+            "revision": revision, **dict.fromkeys(CHECKS, True)}
+
+
+def test_independent_moderator_gets_draft_before_technical_validation():
+    authored = guideline()
+    authored["routes"][0]["lines"][0]["latex"] = r"x=\unknown{2}"
+    corrected = guideline()
+    called = []
+
+    def moderate(value):
+        assert value == authored
+        called.append("moderation")
+        return review(corrected)
+
+    def verify(value):
+        assert value["routes"][0]["lines"][0]["latex"] == r"x=2 \text{or} x=3"
+        called.append("verification")
+        return review()
+
+    result = evaluate(authored, moderate, verify, PACKET)
+    assert called == ["moderation", "verification"]
+    assert result["issues"] == [] and result["guideline"]
+
+
+def test_one_source_line_supports_distinct_awards_and_two_external_ca_dependencies():
+    normalized, issues = compile_guideline(guideline(), PACKET)
+    assert not issues
+    original = {"question_id": "8.3", "printed_marks": 2, "source_page": 4, "source_region_asset": "crop.png",
+                "mark_points": []}
+    projected = project(original, PACKET, normalized, {"moderation": review()})
+    first, second = projected["mark_points"]
+    assert first["solution_evidence_ids"] == second["solution_evidence_ids"]
+    assert first["criterion_id"] != second["criterion_id"]
+    assert "CA from 8.1" in second["descriptor"] and "CA from 8.2" in second["descriptor"]
+    assert not original["mark_points"]
+
+
+def test_alternatives_can_repeat_shared_working_without_double_counting_or_reusing_a_wrong_reference():
+    authored = guideline()
+    route = authored["routes"][0]
+    common = {"latex": "x^2-5x+6=0", "text": "x²−5x+6=0", "awards": []}
+    route["lines"].insert(0, common)
+    other = copy.deepcopy(route)
+    other["heading"] = "Alternative method"
+    other["lines"].insert(1, {"latex": "(x-2)(x-3)=0", "text": "(x−2)(x−3)=0", "awards": []})
+    authored["routes"].append(other)
+    normalized, issues = compile_guideline(authored, PACKET)
+    assert not issues and len(normalized["routes"]) == 2
+    bad = copy.deepcopy(authored)
+    bad["routes"][1]["lines"][-1]["awards"][-1]["from_questions"].append("9.1")
+    assert compile_guideline(bad, PACKET)[1] == ["ca_question_outside_source_context"]
+    other["lines"][-1]["awards"].append(copy.deepcopy(other["lines"][-1]["awards"][0]))
+    assert compile_guideline(authored, PACKET)[1] == ["empty_or_duplicate_award", "route_marks_differ_from_print"]

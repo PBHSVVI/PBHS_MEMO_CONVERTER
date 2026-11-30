@@ -14,6 +14,7 @@ from pathlib import Path
 IMAGE = "public.ecr.aws/supabase/postgres:17.11.0.006"
 SQL = Path(__file__).with_name("rolling-credit.proposed.sql")
 HTTPS_SQL = Path(__file__).with_name("rolling-credit-https.sql")
+VERIFICATION_SQL = Path(__file__).parent.parent / "phase108" / "verification-slot.sql"
 TOKEN = "d" * 64
 JOB = "34567890-0000-4000-8000-012345678901"
 SOURCE = "a" * 64
@@ -39,7 +40,8 @@ def qualified(container):
 
     def seed(settled=155_720_000, historical_headroom=200_000_000):
         keys = ",".join(f"'{item}'" for item in ITEMS)
-        limits = json.dumps({item: {"primary": 250_000_000, "moderation": 250_000_000} for item in ITEMS})
+        limits = json.dumps({item: dict.fromkeys(("primary", "moderation", "verification"), 250_000_000)
+                             for item in ITEMS})
         sql(f"""TRUNCATE memo_credit.receipt, memo_credit.reservation, memo_credit.account;
             INSERT INTO memo_credit.account(phase, job_id, source_digest, history_digest, history_priced, history_settled,
                 history_outstanding, history_uncertain, legacy_headroom, allowed_items, request_limits, not_before, expires_at)
@@ -132,6 +134,18 @@ def qualified(container):
     assert claim(ITEMS[0], 100) == "t"
     assert balance()["outstanding_nusd"] == 100
     claim(ITEMS[0], 100, failure="unique constraint")
+    sql(VERIFICATION_SQL.read_text(), worker=False)
+    seed()
+    claim(ITEMS[0], 50, "verification", request=101, failure="CREDIT_MODERATION_RECEIPT_REQUIRED")
+    assert claim(ITEMS[0], 100) == "t"
+    assert receipt(ITEMS[0], priced=40, upper=40) == "t"
+    assert claim(ITEMS[0], 100, "moderation") == "t"
+    claim(ITEMS[0], 50, "verification", request=101, failure="CREDIT_MODERATION_RECEIPT_REQUIRED")
+    assert receipt(ITEMS[0], purpose="moderation", response="resp_review", priced=30, upper=30) == "t"
+    assert claim(ITEMS[0], 50, "verification", request=101) == "t"
+    assert receipt(ITEMS[0], purpose="verification", response="resp_verify", priced=20, upper=20) == "t"
+    claim(ITEMS[0], 50, "verification", request=102, failure="unique constraint")
+    assert balance()["phase107_commitment_nusd"] == 90
     print("PASS: concurrent claims, two ceilings, rollback, reconnect, missing/uncertain receipts, expiry,")
     print("invalid entries, scope, permission denial, duplicate claim/dispatch/receipt, valid settlement release.")
 

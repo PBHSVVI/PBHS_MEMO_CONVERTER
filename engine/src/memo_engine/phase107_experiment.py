@@ -57,10 +57,10 @@ def prepare(structure, normalized, visual, crops, job_id, source_digest):
     return result
 
 
-def verify_connection(db, worker_token):
+def verify_connection(db, worker_token, expected_commitment=0):
     balance = Phase107CreditRPC(db, worker_token).balance()
-    if balance["phase107_commitment_nusd"] != 0:
-        raise ValueError("The hosted ledger is not at its initial balance")
+    if balance["phase107_commitment_nusd"] != expected_commitment:
+        raise ValueError("The hosted ledger differs from its qualified balance")
     probe = "/rest/v1/rpc/pbhs_phase107_balance"
     for headers, status in (
         ({}, 403),
@@ -238,7 +238,8 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
 if __name__ == "__main__":
     try:
         print("Phase 10.7C restricted HTTPS connection " + json.dumps(
-            verify_connection(SupabaseRest(), os.environ["MEMO_PHASE107_WORKER_TOKEN"]), sort_keys=True,
+            verify_connection(SupabaseRest(), os.environ["MEMO_PHASE107_WORKER_TOKEN"],
+                              int(os.environ.get("MEMO_PHASE107_EXPECTED_COMMITMENT", "0"))), sort_keys=True,
         ))
     except Exception as error:
         raise SystemExit(f"Phase 10.7C restricted HTTPS connection failed ({type(error).__name__})") from None

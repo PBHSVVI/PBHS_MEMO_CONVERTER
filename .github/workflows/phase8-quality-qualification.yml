@@ -36,7 +36,7 @@ on:
       phase107_mode:
         description: Isolated Phase 10.7 HTTPS ledger verification or approved single experiment
         type: choice
-        options: ['off', 'connection', 'representative', 'evidence']
+        options: ['off', 'connection', 'representative', 'evidence', 'authoring_plan', 'authoring']
         default: 'off'
 
 permissions:
@@ -51,7 +51,7 @@ jobs:
       inputs.openai_check == 'off' && !inputs.reconcile_openai_ledger &&
       !inputs.check_provider_connectivity
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.phase107_mode == 'authoring' && 50 || 35 }}
     environment: pbhs-phase107-representative
     concurrency:
       group: pbhs-phase107-representative
@@ -93,14 +93,31 @@ jobs:
           MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
         run: python -m acceptance.phase108.evidence
       - name: Verify the restricted HTTPS balance before inference
-        if: inputs.phase107_mode == 'connection' || inputs.phase107_mode == 'representative'
+        if: inputs.phase107_mode == 'connection' || inputs.phase107_mode == 'representative' || inputs.phase107_mode == 'authoring'
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
+          MEMO_PHASE107_EXPECTED_COMMITMENT: ${{ inputs.phase107_mode == 'authoring' && '11325400' || '0' }}
         run: python -m engine.src.memo_engine.phase107_experiment
+      - name: Verify the private authoring plan without inference
+        if: inputs.phase107_mode == 'authoring_plan'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+          MEMO_PHASE108_GOLD_EXAMPLES: ${{ secrets.MEMO_PHASE108_GOLD_EXAMPLES }}
+          PHASE103_MODE: authoring_plan
+        run: python -m engine.src.memo_engine.phase103_replay
+      - name: Install the existing GOLD output tools
+        if: inputs.phase107_mode == 'authoring'
+        run: |
+          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update -qq
+          sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y -qq --no-install-recommends \
+            pandoc libreoffice-writer libreoffice-math poppler-utils fonts-dejavu-core fonts-liberation2 fonts-stix
       - name: Run the five-item Luna experiment once
-        if: inputs.phase107_mode == 'representative'
+        if: inputs.phase107_mode == 'representative' || inputs.phase107_mode == 'authoring'
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MEMO_OPENAI_ORGANIZATION: ${{ vars.MEMO_OPENAI_ORGANIZATION }}
@@ -112,7 +129,9 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
-          PHASE103_MODE: primary_representative
+          MEMO_PHASE108_GOLD_EXAMPLES: ${{ inputs.phase107_mode == 'authoring' && secrets.MEMO_PHASE108_GOLD_EXAMPLES || '' }}
+          MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
+          PHASE103_MODE: ${{ inputs.phase107_mode == 'authoring' && 'authoring' || 'primary_representative' }}
         run: python -m engine.src.memo_engine.phase103_replay
 
   ledger:
