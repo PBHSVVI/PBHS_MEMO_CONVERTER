@@ -9,47 +9,34 @@ The legacy draft, marking verifier and editor-as-recovery remain available as
 the rollback baseline for earlier runs. The representative route cannot fall
 back to them, and production Process Memo does not select the new route.
 
-The hosted workflow currently exposes only the zero-inference primary plan.
-It reads the existing trial and immutable artifacts, reconciles all historical
-credit namespaces, and binds the exact representative crops. The provider key
-and proposed database connection are absent from this mode.
+The zero-inference primary plan reads the existing trial and immutable
+artifacts, reconciles historical credit namespaces, and binds the representative
+crops. This mode receives no provider key or ledger worker token.
 
-## Hosted changes requiring separate approval
+## Isolated hosted activation
 
-1. Have the PBHS database administrator review and apply
-   [rolling-credit.proposed.sql](rolling-credit.proposed.sql) to the PBHS project
-   only. This creates the private schema memo_credit, three accounting tables,
-   three narrowly granted worker functions, and a disabled NOLOGIN role.
-   It changes no existing memo schema or data. The file is outside
-   the migration directory.
-2. Bootstrap the role through the administrative credential channel using a
-   unique server-only password. Refer to the role as memo_phase107_worker for
-   a direct connection or memo_phase107_worker.njrqiurqljwtuqrvguhj through
-   the PBHS pooler. Use the exact dashboard-provided PBHS host, database postgres
-   and sslmode verify-full. Grant only the permissions specified in the proposal.
-3. Re-run the read-only primary plan and verify its exact source identity,
-   expiry, historical digest and balances. As the administrator, insert the one
-   phase107 account row using the bound job ID and original file digest,
-   priced and settled totals, outstanding and uncertain amounts, legacy
-   unbooked headroom, and the five item keys and each stage's caps from that
-   plan. Use the original trial authorisation window. The account enforces
-   the US$2 pilot ceiling and the US$0.25 Phase 10.7 ceiling.
-   Refuse activation if receipts, hashes, covered legacy namespaces or the
-   authorised window have changed. Keep the historical Storage objects immutable.
-4. In a restricted GitHub environment for the isolated qualification branch,
-   supply the server-only MEMO_PHASE107_CREDIT_DSN secret. Add the
-   primary_representative input to the qualification workflow and permit it to
-   receive this secret and the existing Luna key only on the approved branch and
-   commit. Install [requirements.txt](requirements.txt) only for that paid step.
-   Retain the existing PBHS worker credential and MEMO_LUNA_TRIAL_AUTHORIZATION
-   checks, source binding, included-credit confirmation and no-fallback route.
-   Leave Process Memo, Pages, production main and departmental access unchanged.
-5. Dispatch once for the five planned crops. Store exact proposals, independent
-   moderation and accounting receipts privately. Compare each admitted route
-   and its marks against the original crop and the independent source inventory.
-   Wider processing stays disabled until that independent check passes.
+1. Retain the Phase 10.7B
+   [private ledger](rolling-credit.proposed.sql) and its reconciled account row.
+   Validate its authorisation window, historical digest, source identity, five
+   item bindings, request caps, liabilities, and the US$2 and US$0.25 ceilings.
+2. Apply the [HTTPS RPC wrappers](rolling-credit-https.sql) only to the PBHS
+   project. Substitute the SHA-256 of the isolated worker token. The three RPCs
+   delegate to the installed balance, claim and settlement transactions. The
+   underlying tables stay outside the Data API and have no direct worker grants.
+3. Set the token only in the branch-restricted GitHub environment as
+   `MEMO_PHASE107_WORKER_TOKEN`. The RPCs require the existing server-side
+   Supabase credential plus that token. Leave the original database login
+   disabled. Pin the exact workflow commit, mode and run ID.
+4. Verify the real HTTPS balance without a provider key, then dispatch the
+   representative mode once for the five approved source crops. Retain exact
+   proposals, moderation and accounting receipts in private Storage. Verify
+   the admissions against the independent source inventory.
+5. Remove the dispatch authorisation and worker token and revoke the RPC grants
+   when the bounded run finishes. Preserve the transactional ledger and private
+   evidence for controller review.
 
-Hosted database, credential and paid workflow changes await approval.
+Process Memo, Pages, production main and departmental access are outside this
+activation.
 
 ## Accounting rules
 
@@ -72,7 +59,7 @@ for that same item.
 
 ## Local qualification
 
-Run `py -3.13 acceptance/phase107/qualify_postgres.py` to test the proposed
-SQL in a disposable network-isolated Supabase PostgreSQL 17.11 container.
+Run `py -3.13 acceptance/phase107/qualify_postgres.py` to test the ledger and
+its RPCs in a disposable network-isolated Supabase PostgreSQL 17.11 container.
 Run the Phase 10.7 engine tests alongside the standard engine suite for
 the proposal, moderation, canonical and credit client boundaries.

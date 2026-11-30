@@ -10,7 +10,9 @@ from datetime import UTC, datetime
 
 from jsonschema import Draft202012Validator
 
+from .ai_router import ProviderError
 from .canonical import build_canonical_memo
+from .http import SupabaseRest
 from .openai_adapter import OpenAIInterpreter, primary_request_ceiling
 from .openai_credit import BUCKET
 from .phase103_replay import _count_corrections, _offline_semantic
@@ -18,7 +20,7 @@ from .primary_guideline import (
     EDITOR, MAX_PROPOSAL_BYTES, MODERATOR, STYLE, VERSION, fingerprint, moderation_schema, packed,
     project_admitted, proposal_schema, source_packet, validate_proposal,
 )
-from .rolling_credit import RollingRequestLedger, historical_inventory
+from .rolling_credit import Phase107CreditRPC, RollingRequestLedger, historical_inventory
 from .semantic import interpret_semantics
 
 
@@ -29,10 +31,6 @@ BASELINE = "46359407870"
 PHASE_LIMIT = 250_000_000
 EXPERIMENT_LIMIT = 77_119_625
 REQUEST_LIMIT = 7_956_750
-
-
-class ConnectionQualificationError(ValueError):
-    pass
 
 
 def prepare(structure, normalized, visual, crops, job_id, source_digest):
@@ -59,47 +57,35 @@ def prepare(structure, normalized, visual, crops, job_id, source_digest):
     return result
 
 
-def _connect():
-    # The dedicated DSN is intentionally absent from hosted configuration pending approval.
-    import psycopg
-    from psycopg.conninfo import conninfo_to_dict
-
-    dsn = os.environ["MEMO_PHASE107_CREDIT_DSN"]
-    config = conninfo_to_dict(dsn)
-    project = "njrqiurqljwtuqrvguhj"
-    user, host = config.get("user"), config.get("host") or ""
-    direct = user == "memo_phase107_worker" and host == f"db.{project}.supabase.co"
-    pooled = (user == f"memo_phase107_worker.{project}" and host == "aws-0-eu-west-2.pooler.supabase.com"
-              and config.get("port") in (None, "5432"))
-    if (config.get("sslmode") != "verify-full" or not (direct or pooled) or config.get("hostaddr")
-            or config.get("dbname") != "postgres"):
-        raise ConnectionQualificationError("The restricted DSN failed the approved endpoint or TLS-mode check")
-    return psycopg.connect(dsn, connect_timeout=10)
-
-
-def verify_connection():
-    with _connect() as connection:
-        role, tls = connection.execute(
-            "SELECT current_user, (SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid())"
-        ).fetchone()
-        if role != "memo_phase107_worker":
-            raise ConnectionQualificationError("The restricted connection authenticated as an unexpected role")
-        if not tls:
-            raise ConnectionQualificationError("The client verified TLS to the pooler, but PostgreSQL reported that the backend connection has no TLS")
-        balance = connection.execute("SELECT memo_credit.balance()").fetchone()[0]
-        if not balance or balance["phase107_commitment_nusd"] != 0:
-            raise ConnectionQualificationError("The hosted ledger is not at its initial balance")
-    return {"worker_identity_verified": True, "sslmode": "verify-full", "backend_tls": True, "balance": balance}
+def verify_connection(db, worker_token):
+    balance = Phase107CreditRPC(db, worker_token).balance()
+    if balance["phase107_commitment_nusd"] != 0:
+        raise ValueError("The hosted ledger is not at its initial balance")
+    probe = "/rest/v1/rpc/pbhs_phase107_balance"
+    for headers, status in (
+        ({}, 403),
+        ({"X-PBHS-Phase107-Worker": "0" * 64}, 403),
+        ({"X-PBHS-Phase107-Worker": worker_token, "User-Agent": "Mozilla/5.0"}, 401),
+    ):
+        try:
+            db._request_bytes("POST", probe, body=b"{}", content_type="application/json", extra_headers=headers)
+        except RuntimeError as error:
+            if str(error).startswith(f"Supabase HTTP {status} "):
+                continue
+            raise
+        raise ValueError("An unauthorized HTTPS balance probe was accepted")
+    return {"worker_balance_verified": True, "missing_or_wrong_worker_token_denied": True,
+            "browser_secret_key_denied": True, "balance": balance}
 
 
-def _provider(stage, prompt, schema, task, trial, job_id, deadline, persist_receipt):
+def _provider(stage, prompt, schema, task, trial, job_id, deadline, rpc, persist_receipt):
     _, packet, _, asset, crop, item, _, _, envelope = task
     if primary_request_ceiling(stage, prompt, schema, crop) > envelope[stage]:
         raise ValueError("Request differs from the qualified reservation envelope")
     trial.require_active(datetime.now(UTC))
     binding = fingerprint([VERSION, stage, packet["crop_sha256"], prompt, schema])
     ledger = RollingRequestLedger(
-        _connect, job=job_id, source_digest=trial.source_sha256, item=item, purpose=stage, request_digest=binding,
+        rpc, job=job_id, source_digest=trial.source_sha256, item=item, purpose=stage, request_digest=binding,
         persist_receipt=persist_receipt,
     )
     env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id}
@@ -114,8 +100,12 @@ def evaluate(task, *, editor, moderator, checkpoint, preserve_original=False):
     proposal, editor_receipt = editor(editor_prompt)
     checkpoint("primary", {"packet": packet, "proposal": proposal, "provider": editor_receipt})
     issues = validate_proposal(proposal, packet, figures)
+    codes = {award["id"]: award["code"] for award in proposal["awards"]}
+    summary = {"step_count": len(proposal["steps"]),
+               "route_award_codes": [[codes.get(key) for key in route["awards"]] for route in proposal["routes"]]}
     if issues and issues != ["teacher_decision"]:
-        return {"proposal": proposal, "issues": issues, "moderated": False, "admitted": False}
+        return {"proposal": proposal, "issues": issues, "moderated": False, "admitted": False,
+                "proposal_summary": summary, "moderation_decision": None}
     moderated, moderator_receipt = moderator(moderator_prefix + packed(proposal))
     checkpoint("moderation", {"proposal_digest": fingerprint(proposal), "findings": moderated,
                               "provider": moderator_receipt, "crop_sha256": packet["crop_sha256"]})
@@ -125,13 +115,15 @@ def evaluate(task, *, editor, moderator, checkpoint, preserve_original=False):
         return {
             "issues": ["teacher_decision"] if unanimously_unresolved else ["source_decision_not_independently_confirmed"],
             "moderated": True, "admitted": False,
+            "proposal_summary": summary, "moderation_decision": moderated["decision"],
             **({"teacher_review": {**{key: proposal[key] for key in (
                 "issue", "teacher_suggestion", "teacher_consequence", "steps", "routes", "awards")},
                 "crop_sha256": packet["crop_sha256"], "moderator_reason": moderated["reason"]}} if unanimously_unresolved else {}),
         }
     target = copy.deepcopy(question) if preserve_original else question
     issues = project_admitted(target, proposal, moderated, packet, figures, proof=fingerprint([packet, proposal]))
-    return {"issues": issues, "moderated": True, "admitted": not issues, "projected": target if not issues else None}
+    return {"issues": issues, "moderated": True, "admitted": not issues, "projected": target if not issues else None,
+            "proposal_summary": summary, "moderation_decision": moderated["decision"]}
 
 
 def run(db, trial, job, source, ingestion, normalized, structure, visual, crops, progress, *, paid=False):
@@ -179,12 +171,12 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
             or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
         raise ValueError("Only an original, financially qualified dispatch is eligible")
     trial.require_source(db, job, trial.source_sha256, now=datetime.now(UTC))
-    with _connect() as connection:
-        balance = connection.execute("SELECT memo_credit.balance()").fetchone()[0]
-        if (not balance or balance["history_digest"] != finance["history_digest"]
-                or balance["phase107_commitment_nusd"] != 0
-                or proposed > min(balance["phase107_remaining_nusd"], balance["pilot_remaining_nusd"])):
-            raise ValueError("The transactional balance differs from the reconciled historical inventory")
+    rpc = Phase107CreditRPC(db, os.environ["MEMO_PHASE107_WORKER_TOKEN"])
+    balance = rpc.balance()
+    if (balance["history_digest"] != finance["history_digest"]
+            or balance["phase107_commitment_nusd"] != 0
+            or proposed > min(balance["phase107_remaining_nusd"], balance["pilot_remaining_nusd"])):
+        raise ValueError("The transactional balance differs from the reconciled historical inventory")
     run_id = str(int(os.environ["GITHUB_RUN_ID"]))
     if not run_id.isdigit():
         raise ValueError("Invalid private comparison run")
@@ -202,7 +194,13 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
                 if db.download_json(BUCKET, path) != value:
                     raise ValueError("Private financial receipt does not match its durable copy")
 
-            return _provider(stage, prompt, schema, task, trial, job_id, deadline, retain_receipt)
+            try:
+                value, receipt = _provider(stage, prompt, schema, task, trial, job_id, deadline, rpc, retain_receipt)
+            except ProviderError as error:
+                progress("phase107_provider_blocked", {"question": qid, "purpose": stage, "code": error.code})
+                raise
+            progress("phase107_request_usage", {"question": qid, "purpose": stage, "usage": receipt["usage"]})
+            return value, receipt
 
         result = evaluate(task, editor=lambda prompt: ask("primary", prompt, proposal_schema()),
                           moderator=lambda prompt: ask("moderation", prompt, moderation_schema()),
@@ -218,7 +216,9 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
                     suggestion.get("rendered_asset_ref") == ref for suggestion in row["suggestions"]
                 )
             )]
-        outcomes[qid] = {key: result[key] for key in ("issues", "moderated", "admitted")}
+        outcomes[qid] = {key: result[key] for key in ("issues", "moderated", "admitted",
+                                                     "proposal_summary", "moderation_decision")}
+        outcomes[qid]["admitted_marks"] = task[1]["allocation"] if result["admitted"] else 0
         progress("phase107_item", {"question": qid, **outcomes[qid]})
     semantic = interpret_semantics(structure, classifier=_offline_semantic)
     canonical, final_validation, _ = build_canonical_memo(job, ingestion, normalized, structure, semantic, source)
@@ -226,17 +226,19 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     db.upload_json(BUCKET, f"{output}/validation.json", final_validation, upsert=False)
     if db.get_job(job_id) != job or _count_corrections(db, job_id):
         raise ValueError("Live job changed during private comparison")
-    with _connect() as connection:
-        final_balance = connection.execute("SELECT memo_credit.balance()").fetchone()[0]
-    return {"items": outcomes, "transactional_credit": final_balance, "live_job_unchanged": True,
+    admitted_new = [item for qid, item in outcomes.items() if qid != CONTROL and item["admitted"]]
+    return {"items": outcomes, "transactional_credit": rpc.balance(), "live_job_unchanged": True,
+            "cumulative": {"verified_items": plan["qualified_baseline"]["items"] + len(admitted_new),
+                           "verified_marks": plan["qualified_baseline"]["marks"] +
+                           sum(item["admitted_marks"] for item in admitted_new)},
             "full_form3_render_ready": canonical["status"] == "render_ready",
             "representative_requires_independent_controller_review": True}
 
 
 if __name__ == "__main__":
     try:
-        print("Phase 10.7B restricted connection " + json.dumps(verify_connection(), sort_keys=True))
-    except ConnectionQualificationError as error:
-        raise SystemExit(f"Phase 10.7B restricted connection failed: {error}") from None
+        print("Phase 10.7C restricted HTTPS connection " + json.dumps(
+            verify_connection(SupabaseRest(), os.environ["MEMO_PHASE107_WORKER_TOKEN"]), sort_keys=True,
+        ))
     except Exception as error:
-        raise SystemExit(f"Phase 10.7B restricted connection failed ({type(error).__name__})") from None
+        raise SystemExit(f"Phase 10.7C restricted HTTPS connection failed ({type(error).__name__})") from None

@@ -34,7 +34,7 @@ on:
         type: string
         required: false
       phase107_mode:
-        description: Isolated Phase 10.7B ledger verification or approved single experiment
+        description: Isolated Phase 10.7 HTTPS ledger verification or approved single experiment
         type: choice
         options: ['off', 'connection', 'representative']
         default: 'off'
@@ -66,7 +66,7 @@ jobs:
         run: |
           if [ -z "$APPROVED_SHA" ] || [ "$GITHUB_SHA" != "$APPROVED_SHA" ] ||
              [ "$GITHUB_RUN_ID" != "$APPROVED_RUN_ID" ] || [ "$REQUESTED_MODE" != "$APPROVED_MODE" ]; then
-            echo 'The isolated Phase 10.7B dispatch is outside its approved scope.'
+            echo 'The isolated Phase 10.7 dispatch is outside its approved scope.'
             exit 1
           fi
       - uses: actions/checkout@v4
@@ -78,35 +78,18 @@ jobs:
           python-version: "3.13"
       - name: Install the isolated worker and OCR
         run: |
-          python -m pip install --disable-pip-version-check -r engine/requirements.txt -r acceptance/phase107/requirements.txt
+          python -m pip install --disable-pip-version-check -r engine/requirements.txt
           if ! command -v tesseract >/dev/null 2>&1; then
             sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
             sudo apt-get update -qq
             sudo apt-get install -y -qq tesseract-ocr
           fi
-      - name: Verify the Supabase database CA
-        run: |
-          ca="$RUNNER_TEMP/pbhs-supabase-ca.crt"
-          curl --fail --silent --show-error --max-time 30 \
-            'https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt' \
-            --output "$ca"
-          printf '%s  %s\n' 700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7 "$ca" | sha256sum --check --status
-          printf 'PGSSLROOTCERT=%s\n' "$ca" >> "$GITHUB_ENV"
-      - name: Verify the restricted TLS connection before inference
+      - name: Verify the restricted HTTPS balance before inference
         env:
-          MEMO_PHASE107_CREDIT_DSN: ${{ secrets.MEMO_PHASE107_CREDIT_DSN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
         run: python -m engine.src.memo_engine.phase107_experiment
-      - name: Check direct database reachability without credentials
-        if: failure() && inputs.phase107_mode == 'connection'
-        run: |
-          python - <<'PY'
-          import socket
-          try:
-              with socket.create_connection(("db.njrqiurqljwtuqrvguhj.supabase.co", 5432), timeout=6):
-                  print("Direct database TCP reachable.")
-          except OSError:
-              print("Direct database TCP unreachable from this runner.")
-          PY
       - name: Run the five-item Luna experiment once
         if: inputs.phase107_mode == 'representative'
         env:
@@ -119,7 +102,7 @@ jobs:
           MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          MEMO_PHASE107_CREDIT_DSN: ${{ secrets.MEMO_PHASE107_CREDIT_DSN }}
+          MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
           PHASE103_MODE: primary_representative
         run: python -m engine.src.memo_engine.phase103_replay
 

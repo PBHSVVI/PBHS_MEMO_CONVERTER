@@ -113,31 +113,61 @@ def historical_inventory(db) -> dict:
     }
 
 
+class Phase107CreditRPC:
+    """The three Phase 10.7 operations on the existing server-side HTTPS API."""
+
+    def __init__(self, db, worker_token):
+        if db.base != PBHS_URL or not re.fullmatch(r"[0-9a-f]{64}", worker_token):
+            raise ValueError("The isolated PBHS HTTPS worker is not configured")
+        self.db = db
+        self.worker_token = worker_token
+
+    def _call(self, operation, body):
+        raw = self.db._request_bytes(
+            "POST", f"/rest/v1/rpc/pbhs_phase107_{operation}",
+            body=json.dumps(body).encode("utf-8"), content_type="application/json",
+            extra_headers={"X-PBHS-Phase107-Worker": self.worker_token},
+        )
+        return json.loads(raw)
+
+    def balance(self):
+        result = self._call("balance", {})
+        if not isinstance(result, dict):
+            raise ValueError("The transactional balance is unavailable")
+        return result
+
+    def claim(self, body):
+        return self._call("claim", body)
+
+    def settle(self, body):
+        return self._call("settle", body)
+
+
 class RollingRequestLedger:
     """One request identity, never a retry token. The database commits before POST."""
 
     synthetic = False
 
-    def __init__(self, connect, *, job, source_digest, item, purpose, request_digest, persist_receipt):
-        self.connect, self.bound_trial_job_id, self.source_digest = connect, job, source_digest
+    def __init__(self, rpc, *, job, source_digest, item, purpose, request_digest, persist_receipt):
+        self.rpc, self.bound_trial_job_id, self.source_digest = rpc, job, source_digest
         self.item, self.purpose, self.request_digest = item, purpose, request_digest
         self.persist_receipt = persist_receipt
 
-    def _call(self, statement, args):
+    def _confirm(self, operation, body):
         try:
-            with self.connect() as connection:
-                row = connection.execute(statement, args).fetchone()
-                if row != (True,):
-                    raise ValueError("Missing transactional credit acknowledgement")
+            if operation(body) is not True:
+                raise ValueError("Missing transactional credit acknowledgement")
         except Exception:
             raise ProviderError("OPENAI_ROLLING_CREDIT_DENIED", "The rolling credit approval could not be committed.") from None
 
     def reserve(self, stage, request_ceiling_nusd):
         if stage != self.purpose:
             raise ProviderError("OPENAI_ROLLING_CREDIT_DENIED", "The request purpose differs from its approval.")
-        self._call("SELECT memo_credit.claim(%s::uuid, %s, %s, %s, %s, %s)",
-                   (self.bound_trial_job_id, self.source_digest, self.item, self.purpose, self.request_digest,
-                    request_ceiling_nusd))
+        self._confirm(self.rpc.claim, {
+            "bound_job": self.bound_trial_job_id, "bound_digest": self.source_digest,
+            "item_key": self.item, "request_purpose": self.purpose, "body_digest": self.request_digest,
+            "proposed": request_ceiling_nusd,
+        })
         return request_ceiling_nusd
 
     def finish(self, reserved, receipt):
@@ -177,8 +207,11 @@ class RollingRequestLedger:
             raise ProviderError(
                 "OPENAI_RECEIPT_NOT_RETAINED", "The private financial receipt could not be confirmed. The full reservation remains outstanding.",
             ) from None
-        self._call("SELECT memo_credit.settle(%s, %s, %s, %s, %s, %s, %s, %s)", (
-            self.item, self.purpose, verified, verified and receipt["status"] == "success",
-            provider_id if verified else None, usage.get("estimated_cost_nusd") if verified else None,
-            usage.get("estimated_upper_cost_nusd") if verified else None, audit_digest,
-        ))
+        self._confirm(self.rpc.settle, {
+            "item_key": self.item, "request_purpose": self.purpose, "is_verified": verified,
+            "is_readable": verified and receipt["status"] == "success",
+            "provider_id": provider_id if verified else None,
+            "priced_nusd": usage["estimated_cost_nusd"] if verified else None,
+            "upper_nusd": usage["estimated_upper_cost_nusd"] if verified else None,
+            "receipt_digest": audit_digest,
+        })
