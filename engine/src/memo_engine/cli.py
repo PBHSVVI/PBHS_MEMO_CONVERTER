@@ -263,7 +263,7 @@ def _try_reuse_semantic(
 
 
 def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
-            db: Any = None, admission_replay: bool = False) -> int:
+            db: Any = None, admission_replay: bool = False, source_converter: Any = None) -> int:
     if admission_replay and not (replay_visual or {}).get("admission_revalidation"):
         raise ValueError("Admission replay requires its audited saved visual generation")
     db = db or SupabaseRest()
@@ -295,7 +295,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         openai_enabled = os.environ.get("MEMO_OPENAI_ENABLED", "").strip().lower() == "true"
         if trial and (not openai_enabled or admission_replay or replay_visual is not None):
             raise LunaTrialFailure("LUNA_TRIAL_ROUTE_BLOCKED", "The authorised Luna route is unavailable for this job.")
-        if not trial and not admission_replay and openai_enabled:
+        if not trial and not admission_replay and openai_enabled and source_converter is None:
             openai = OpenAIInterpreter(CreditLedger(db), os.environ, job_id=job_id)
         source_path = validate_source_path(job)
         source_bytes = db.download_object(BUCKET, source_path)
@@ -305,15 +305,26 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         if not trial:
             db.upload_json(BUCKET, ingestion_path, ingestion)
         source = ingestion["source"]
+        if trial and os.environ.get("MEMO_LUNA_SOURCE_CONVERSION") == "true" and source_converter is None:
+            from .luna_conversion import SourceGuidelineConverter
+            source_converter = SourceGuidelineConverter(
+                job_id=job_id, trial=trial, credit_db=db, env=os.environ,
+                examples=json.loads(os.environ.get("MEMO_LUNA_STYLE_EXAMPLES", "[]")),
+            )
+        if source_converter is not None:
+            if replay_visual is not None or admission_replay:
+                raise ValueError("A source conversion must use the job's own source and saved checkpoints")
+            source_converter.require_source(job, source)
         if trial:
             trial.bind(db, job, source["sha256"], now=dt.datetime.now(dt.UTC))
             archive_previous_visual_attempt(db, job)
             trial_env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id,
                          "MEMO_VISUAL_PROVIDER_ORDER": "openai", "MEMO_APPROVED_PROVIDERS": "openai"}
-            openai = strict_stage(
-                lambda: OpenAIInterpreter(CreditLedger(db, bound_trial_job_id=job_id), trial_env, job_id=job_id),
-                "authorization",
-            )()
+            if source_converter is None:
+                openai = strict_stage(
+                    lambda: OpenAIInterpreter(CreditLedger(db, bound_trial_job_id=job_id), trial_env, job_id=job_id),
+                    "authorization",
+                )()
             db.add_event(job, "luna_trial_route_bound", "ingestion", {
                 "model": LUNA_MODEL, "provider": "openai", "fallback_enabled": False,
             })
@@ -324,7 +335,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         semantic_classifier = openai.semantic if openai else None
         guideline_verifier = openai.verify_guideline if openai and replay_visual else None
         visual_options = {}
-        if trial:
+        if trial and source_converter is None:
             marking_interpreter = strict_stage(openai.marking, "marking")
             semantic_classifier = strict_stage(openai.semantic, "semantic")
             guideline_verifier = strict_stage(openai.verify_guideline, "guideline_verification")
@@ -382,7 +393,13 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             else:
                 db.add_event(job, "marking_revalidation_visual_complete" if replay_visual.get("marking_revalidation") else "coordinate_revalidation_visual_complete", "visual_evidence",
                              replay_visual.get("marking_revalidation") or replay_visual["coordinate_revalidation"])
-        if visual_cache_is_complete(cached_visual, source["sha256"]):
+        if source_converter is not None:
+            if not normalized.get("content", {}).get("document_map"):
+                raise LunaTrialFailure("LUNA_SOURCE_REGIONS_REQUIRED", "This source has no verified question regions.", "visual")
+            visual = {"job_id": job_id, "source_sha256": source["sha256"], "assets": [], "runs": [],
+                      "evidence": [], "mark_changes": [], "exceptions": [], "summary": {},
+                      "provider_state": {"status": "source_regions_prepared"}}
+        elif visual_cache_is_complete(cached_visual, source["sha256"]):
             visual = cached_visual
             visual_artifacts: list[dict[str, Any]] = []
             visual_cache_hit = True
@@ -523,7 +540,33 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             ),
             visual,
         )
-        if visual.get("evidence"):
+        if source_converter is not None:
+            prefix = f"{job['user_id']}/{job_id}"
+
+            def saved_record(key):
+                try:
+                    return db.download_json(BUCKET, f"{prefix}/internal/source-guidelines/{key}.json")
+                except RuntimeError as exc:
+                    if getattr(exc.__cause__, "code", None) in {400, 404} and "not found" in str(exc).lower():
+                        return None
+                    raise
+
+            def retain_record(key, value):
+                existing = saved_record(key)
+                if existing is None:
+                    db.upload_json(BUCKET, f"{prefix}/internal/source-guidelines/{key}.json", value, upsert=False)
+                elif existing != value:
+                    raise ValueError("A saved source interpretation record would change")
+
+            structure, source_admission = strict_stage(source_converter.convert, "source_guidelines")(
+                structure, normalized, visual,
+                load_crop=lambda ref: db.download_object(BUCKET, f"{prefix}/{ref}"), load=saved_record, save=retain_record,
+            )
+            db.add_event(job, "luna_source_guidelines_complete", "structure", {
+                "verified_items": sum(item["admitted"] for item in source_admission.values()),
+                "considered_items": len(source_admission),
+            })
+        elif visual.get("evidence"):
             marking_path=f"{job['user_id']}/{job_id}/internal/marking_interpretation.json"
             try:
                 cached_marking=db.download_json(BUCKET,marking_path)
@@ -624,7 +667,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             if build_semantic_plan(structure)[1]:
                 raise ValueError("Admission replay would require fresh semantic interpretation")
             semantic, semantic_cache_job_id, reusable_ai_results, partial_cache_job_id = None, None, [], None
-        elif trial:
+        elif trial or source_converter is not None:
             # A fresh trial measures only its own admitted observations.
             semantic, semantic_cache_job_id, reusable_ai_results, partial_cache_job_id = None, None, [], None
         else:
@@ -635,6 +678,8 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 partial_cache_job_id,
             ) = _try_reuse_semantic(db, job, structure, source["sha256"])
 
+        if source_converter is not None and build_semantic_plan(structure)[1]:
+            raise LunaTrialFailure("LUNA_SOURCE_SEMANTICS_UNVERIFIED", "Some source marking criteria could not be verified.", "source_guidelines")
         if semantic is None:
             semantic = interpret_semantics(
                 structure,

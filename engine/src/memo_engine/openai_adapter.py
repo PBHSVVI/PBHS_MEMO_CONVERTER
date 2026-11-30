@@ -185,6 +185,7 @@ class OpenAIInterpreter:
 
     def _respond(self, *, stage: str, prompt: str, schema: dict[str, Any],
                  image: bytes | None = None, mime: str | None = None,
+                 source_images: tuple[tuple[bytes, str], ...] = (),
                  complete_guideline: bool = False,
                  deadline: float | None = None, clock: Callable[[], float] = time.monotonic) -> Response:
         schema_name, output_limit = {
@@ -198,13 +199,17 @@ class OpenAIInterpreter:
             schema_name, output_limit = f"memo_{stage}_source_guideline", PRIMARY_OUTPUT_LIMITS[stage]
         transport_schema = _transport_schema(schema)
         input_ceiling = _input_ceiling(prompt, transport_schema, image)
+        if source_images:
+            if image is not None or stage not in PRIMARY_OUTPUT_LIMITS or len(source_images) > 20:
+                raise ProviderError("OPENAI_IMAGE_LIMIT", "The source group is outside the supported request envelope.")
+            input_ceiling += sum(_image_token_ceiling(data) for data, _ in source_images)
         # Reserve every input token at the highest enabled write price. Output
         # limits include reasoning tokens, so these are reserved exactly once.
         reserved = input_ceiling * CACHE_WRITE_RATE + output_limit * OUTPUT_RATE
         content = [{"type": "input_text", "text": prompt}]
-        if image is not None:
-            encoded = base64.b64encode(image).decode("ascii")
-            content.append({"type": "input_image", "detail": "high", "image_url": f"data:{mime};base64,{encoded}"})
+        for data, content_type in ((image, mime),) if image is not None else source_images:
+            encoded = base64.b64encode(data).decode("ascii")
+            content.append({"type": "input_image", "detail": "high", "image_url": f"data:{content_type};base64,{encoded}"})
         body = {
             "model": MODEL,
             "service_tier": "default",
@@ -370,3 +375,11 @@ class OpenAIInterpreter:
         if stage not in PRIMARY_OUTPUT_LIMITS or self.ledger.synthetic or not self.ledger.bound_trial_job_id:
             raise ProviderError("OPENAI_POLICY_BLOCKED", "Primary interpretation requires a bound trial.")
         return self._respond(stage=stage, prompt=prompt, schema=schema, image=crop, mime=mime, deadline=deadline)
+
+    def source_guidelines(self, stage: str, prompt: str, schema: dict[str, Any], images: tuple[tuple[bytes, str], ...],
+                          *, deadline: float) -> Response:
+        if stage not in PRIMARY_OUTPUT_LIMITS or self.ledger.synthetic or not self.ledger.bound_trial_job_id:
+            raise ProviderError("OPENAI_POLICY_BLOCKED", "Luna source conversion requires a bound authorisation.")
+        if not images or any(mime not in {"image/png", "image/jpeg"} for _, mime in images):
+            raise ProviderError("OPENAI_IMAGE_INVALID", "The source group has no supported source images.")
+        return self._respond(stage=stage, prompt=prompt, schema=schema, source_images=images, deadline=deadline)

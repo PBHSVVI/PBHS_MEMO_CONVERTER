@@ -36,7 +36,7 @@ on:
       phase107_mode:
         description: Isolated Phase 10.7 HTTPS ledger verification or approved single experiment
         type: choice
-        options: ['off', 'connection', 'representative', 'evidence', 'authoring_plan', 'authoring', 'authoring_recheck', 'convert_plan', 'convert_batch', 'convert_render']
+        options: ['off', 'connection', 'representative', 'evidence', 'authoring_plan', 'authoring', 'authoring_recheck', 'convert_plan', 'convert_batch', 'convert_render', 'autonomous']
         default: 'off'
 
 permissions:
@@ -51,7 +51,7 @@ jobs:
       inputs.openai_check == 'off' && !inputs.reconcile_openai_ledger &&
       !inputs.check_provider_connectivity
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (inputs.phase107_mode == 'authoring' || inputs.phase107_mode == 'convert_batch') && 50 || 35 }}
+    timeout-minutes: ${{ inputs.phase107_mode == 'autonomous' && 60 || (inputs.phase107_mode == 'authoring' || inputs.phase107_mode == 'convert_batch') && 50 || 35 }}
     environment: pbhs-phase107-representative
     concurrency:
       group: pbhs-phase107-representative
@@ -110,7 +110,7 @@ jobs:
           PHASE103_MODE: authoring_plan
         run: python -m engine.src.memo_engine.phase103_replay
       - name: Install the existing GOLD output tools
-        if: inputs.phase107_mode == 'authoring' || inputs.phase107_mode == 'authoring_recheck' || inputs.phase107_mode == 'convert_render'
+        if: inputs.phase107_mode == 'authoring' || inputs.phase107_mode == 'authoring_recheck' || inputs.phase107_mode == 'convert_render' || inputs.phase107_mode == 'autonomous'
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update -qq
@@ -164,6 +164,48 @@ jobs:
           PHASE103_SOURCE_RUN: ${{ inputs.phase103_source_run }}
           PHASE103_MODE: ${{ inputs.phase107_mode }}
         run: python -m engine.src.memo_engine.phase103_replay
+      - uses: actions/setup-node@v4
+        if: inputs.phase107_mode == 'autonomous'
+        with:
+          node-version: '24'
+      - name: Run an authenticated upload and the ordinary worker in an isolated project
+        if: inputs.phase107_mode == 'autonomous'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MEMO_OPENAI_ORGANIZATION: ${{ vars.MEMO_OPENAI_ORGANIZATION }}
+          MEMO_OPENAI_PROJECT: ${{ vars.MEMO_OPENAI_PROJECT }}
+          MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED: ${{ vars.MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED }}
+          MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED: ${{ vars.MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+          MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
+          MEMO_PHASE108_GOLD_EXAMPLES: ${{ secrets.MEMO_PHASE108_GOLD_EXAMPLES }}
+          MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
+          MEMO_PHASE1010_JOB: ${{ vars.MEMO_PHASE1010_JOB }}
+        run: bash acceptance/phase1010/run.sh
+      - name: Exercise confirmed owner decisions only after the autonomous result is frozen
+        if: inputs.phase107_mode == 'autonomous'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MEMO_OPENAI_ORGANIZATION: ${{ vars.MEMO_OPENAI_ORGANIZATION }}
+          MEMO_OPENAI_PROJECT: ${{ vars.MEMO_OPENAI_PROJECT }}
+          MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED: ${{ vars.MEMO_OPENAI_INCLUDED_CREDIT_CONFIRMED }}
+          MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED: ${{ vars.MEMO_OPENAI_SCHOOL_PRIVATE_APPROVED }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+          MEMO_PHASE107_WORKER_TOKEN: ${{ secrets.MEMO_PHASE107_WORKER_TOKEN }}
+          MEMO_PHASE108_GOLD_EXAMPLES: ${{ secrets.MEMO_PHASE108_GOLD_EXAMPLES }}
+          MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
+          MEMO_PHASE1010_JOB: ${{ vars.MEMO_PHASE1010_JOB }}
+          MEMO_PHASE1010_TEACHER_DECISIONS: ${{ secrets.MEMO_PHASE1010_TEACHER_DECISIONS }}
+        run: bash acceptance/phase1010/run.sh review
+      - name: Stop the isolated project
+        if: always() && inputs.phase107_mode == 'autonomous'
+        env:
+          MEMO_PHASE1010_JOB: ${{ vars.MEMO_PHASE1010_JOB }}
+        run: bash acceptance/phase1010/run.sh cleanup
 
   ledger:
     if: inputs.reconcile_openai_ledger

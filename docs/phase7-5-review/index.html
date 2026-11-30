@@ -757,7 +757,17 @@ function waitsForSavedNumbering(item,list,targets){
   &&s.rendered_asset_ref===pending[0].rendered_asset_ref);
 }
 function actionableReviewQueue(list,staged=[],parentDone=new Set(),projection=null){
- const source=(Array.isArray(list)?list:[]).filter(item=>!item?.non_actionable),targets=stagedTargetSet(staged,projection);
+ const rows=Array.isArray(list)?list:[];
+ const converterChecks=new Set(rows.filter(item=>item?.category==='source_guideline_unverified').map(item=>String(item.affected_id||'')));
+ const sourceDecisions=new Set(rows.filter(item=>item?.category==='source_marking_clarification').map(item=>String(item.affected_id||'')));
+ const source=rows.filter(item=>{
+  if(item?.non_actionable||item?.category==='source_guideline_unverified')return false;
+  const id=String(item.affected_id||'');
+  if(item.category==='item_total_mismatch'&&(converterChecks.has(id)||sourceDecisions.has(id)))return false;
+  if(item.category==='document_total_mismatch'&&(converterChecks.size||sourceDecisions.size))return false;
+  if(item.category==='question_total_mismatch'&&[...converterChecks,...sourceDecisions].some(q=>q===id||q.startsWith(id+'.')))return false;
+  return true;
+ }),targets=stagedTargetSet(staged,projection);
  const unstaged=source.filter(item=>!exceptionCoveredByTargets(item,targets)
   &&!waitsForSavedNumbering(item,source,targets)&&!parentDone.has(exceptionTargetKey(item)));
  const ordered=unstaged.filter(item=>!isDependent(item,unstaged,staged,targets)).sort(compareReviewItems);
@@ -1573,6 +1583,18 @@ function renderHistoryDecision(ex){
  later.onclick=teacherAction(()=>skipCurrentReview());host.append(later);
 }
 function renderTeacherDecision(ex,structure,normalized){
+ if(ex.category==='source_marking_clarification'){
+  const host=$('#decisionCard'),clarification=ex.suggestions?.find(item=>item.clarification)?.clarification;
+  const routes=clarification?.routes||[];
+  const solutions=routes.flatMap((route,index)=>[...(index?['OR']:[]),...route.lines.map(line=>line.latex||line.text)]);
+  const marks=routes.flatMap((route,index)=>[...(index?['OR']:[]),...route.lines.flatMap(line=>line.awards.map(award=>`1${award.code} ${award.criterion}${award.condition?` (${award.condition})`:''}`))]).join('\n');
+  const working=routes.map(route=>route.lines.map(line=>line.text||line.latex).filter(Boolean).join('\n')).join('\n\nOR\n\n');
+  host.innerHTML=`<h3>Confirm the marking for Question ${esc(ex.affected_id)}</h3><p>${esc(clarification?.reason||ex.message)}</p><p>${esc(clarification?.recommendation||'')}</p><b>Proposed working</b><pre>${esc(working)}</pre><b>Proposed marking</b><pre>${esc(marks)}</pre>${routes.length===1?'<button class="primary" id="acceptDecision">Review this suggestion</button>':''}<button class="secondary" id="editDecision">Edit suggestion</button><button class="secondary" id="reviewLater">Review later</button>`;
+  if(routes.length===1)$('#acceptDecision').onclick=teacherAction(button=>submitContent({target:ex.affected_id,solutionLines:solutions,markingText:marks},button));
+  $('#editDecision').onclick=teacherAction(()=>openTeacherEditor('content',{working:solutions.join('\n'),marking:marks}));
+  $('#reviewLater').onclick=teacherAction(skipCurrentReview);
+  return;
+ }
  if(ex.category==='post_correction_history_conflict'){
   renderHistoryDecision(ex);
   return;

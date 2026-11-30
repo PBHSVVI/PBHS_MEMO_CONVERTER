@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${GITHUB_RUN_ATTEMPT:-}" == 1 && "${MEMO_PHASE1010_JOB:-}" =~ ^[a-f0-9-]{36}$ ]]
+export MEMO_PHASE1010_WORK="$RUNNER_TEMP/phase1010"
+work="$MEMO_PHASE1010_WORK"
+umask 077
+
+isolated() (
+  unset SUPABASE_URL SUPABASE_SECRET_KEY OPENAI_API_KEY MEMO_LUNA_TRIAL_AUTHORIZATION
+  unset MEMO_PHASE107_WORKER_TOKEN MEMO_PHASE1010_TEACHER_DECISIONS MEMO_PHASE108_GOLD_EXAMPLES
+  npm exec --yes --package=supabase@2.98.0 -- supabase --yes --agent no --workdir "$work/project" "$@"
+)
+cleanup() {
+  if [[ -f "$work/edge.pid" ]]; then kill "$(cat "$work/edge.pid")" 2>/dev/null || true; fi
+  isolated stop --no-backup > "$work/stop.log" 2>&1 || true
+}
+local_credentials() {
+  source "$work/local.env"
+  export MEMO_PHASE1010_LOCAL_URL="$API_URL"
+  export MEMO_PHASE1010_LOCAL_ADMIN="${SECRET_KEY:-$SERVICE_ROLE_KEY}"
+  export MEMO_PHASE1010_LOCAL_PUBLIC="${PUBLISHABLE_KEY:-$ANON_KEY}"
+  [[ "$MEMO_PHASE1010_LOCAL_URL" == 'http://127.0.0.1:54321' ]]
+}
+case "${1:-initial}" in
+  cleanup) if [[ -d "$work/project" ]]; then cleanup; fi; exit 0 ;;
+  review)
+    local_credentials
+    node acceptance/phase1010/review.mjs
+    if [[ -f "$work/review.json" ]]; then python -m acceptance.phase1010.execute recheck; fi
+    exit 0 ;;
+esac
+
+mkdir "$work"
+python -m acceptance.phase1010.isolate "$work/project"
+python -m acceptance.phase1010.execute source
+if ! isolated start -x studio,imgproxy,realtime,logflare,vector,postgres-meta,supavisor,edge-runtime > "$work/start.log" 2>&1; then
+  echo 'Isolated Supabase did not initialise.'
+  exit 1
+fi
+isolated status -o env > "$work/local.env" 2> "$work/status.log"
+local_credentials
+
+# Supply only isolated credentials and a transport marker to the local Edge runtime.
+{
+  printf 'GITHUB_TOKEN=isolated-transport-only\nGITHUB_REF=isolated-phase1010\n'
+  printf 'MEMO_PHASE1010_JOB=%s\n' "$MEMO_PHASE1010_JOB"
+} > "$work/edge.env"
+isolated functions serve --env-file "$work/edge.env" > "$work/edge.log" 2>&1 < /dev/null &
+echo "$!" > "$work/edge.pid"
+npm ci --prefix web --no-audit --no-fund > "$work/web-install.log" 2>&1
+for attempt in $(seq 1 75); do
+  [[ $(curl --max-time 4 -s -o /dev/null -w '%{http_code}' -X OPTIONS \
+    -H 'Origin: http://127.0.0.1:5173' -H 'Access-Control-Request-Method: POST' \
+    "$API_URL/functions/v1/dispatch-memo") =~ ^20[04]$ ]] && break
+  if [[ "$attempt" == 75 ]]; then echo 'Isolated authenticated dispatch route did not start.'; exit 1; fi
+  sleep 2
+done
+node acceptance/phase1010/upload.mjs
+python -m acceptance.phase1010.execute convert
