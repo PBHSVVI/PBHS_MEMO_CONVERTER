@@ -408,6 +408,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
     quality = None
     quality_financials = None
     prior_quality = None
+    followup_modes = {"quality_followup_plan", "quality_followup"}
     if quality_mode:
         from .phase105_recovery import QuestionRecovery
 
@@ -417,13 +418,29 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
             copy.deepcopy(marked), normalized, visual, load_crop=crop_bytes.__getitem__,
             verifier=None, cached=stored["guideline_verification"], editor=quality.prepare,
         )
-        if quality_mode in {"quality_audit", "quality_cached"}:
+        if quality_mode in {"quality_audit", "quality_cached"} | followup_modes:
             prior_quality = quality.reuse(prepare, os.environ["PHASE105_RESPONSE_RUN"])
             progress("quality_responses_reused", {"count": len(quality.results)})
             run_id = os.environ["GITHUB_RUN_ID"]
             if not re.fullmatch(r"\d{1,20}", run_id):
                 raise ValueError("Invalid private replay run")
             private_prefix = f"{trial.owner_id}/phase105-comparisons/{run_id}"
+            if quality_mode in followup_modes:
+                from .phase106_recovery import PHASE105_FINAL_RUN, prepare_followup, run_followup
+
+                progress("phase106_saved_baseline")
+                baseline = db.download_json(BUCKET, f"{trial.owner_id}/phase105-comparisons/{PHASE105_FINAL_RUN}/verification.json")
+                if (set(baseline["items"]) != set(prior_quality["items"])
+                        or sum(row["accepted"] for row in baseline["items"].values()) != 18):
+                    raise ValueError("The final Phase 10.5 verification record is incomplete")
+                prior_quality = baseline
+                targets, request_plan = prepare_followup(quality, prior_quality)
+                progress("phase106_request_plan", request_plan)
+                if quality_mode == "quality_followup":
+                    trial.require_source(db, job, hashlib.sha256(source).hexdigest(), now=datetime.now(UTC))
+                    private_prefix = f"{trial.owner_id}/phase106-comparisons/{run_id}"
+                    quality_financials = run_followup(quality, targets, run_id, private_prefix, progress)
+                    progress("phase106_credit_reconciled", quality_financials)
         else:
             request_plan = quality.plan(prepare)
             progress("quality_request_plan", request_plan)
@@ -459,7 +476,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         if canonical["status"] == "render_ready" and validation["passed"]:
             progress("private_render")
             output = _render_private(db, private_prefix, canonical, source, crops)
-    if quality_mode in {"quality_recovery", "quality_cached"}:
+    if quality_mode in {"quality_recovery", "quality_cached", "quality_followup"}:
         db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
         db.upload_json(BUCKET, f"{private_prefix}/canonical.json", canonical, upsert=False)
         db.upload_json(BUCKET, f"{private_prefix}/validation.json", validation, upsert=False)
@@ -477,14 +494,17 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
     progress("reconcile")
     ledger = reconcile_ledger(db)
     followup_audit = {}
-    if quality_mode == "quality_audit":
-        from .phase106_recovery import artifact_identity, financial_inventory, saved_gap_report
+    if quality_mode == "quality_audit" or quality_mode in followup_modes:
+        from .phase106_recovery import artifact_identity, financial_inventory, onboarding_inventory, saved_gap_report
 
         finance = financial_inventory(db)
         gaps = saved_gap_report(quality, verification)
         progress("phase106_financial_inventory", finance)
         progress("phase106_saved_gaps", {"items": gaps})
-        progress("phase106_amanda_artifact_identity", artifact_identity(db))
+        if quality_mode != "quality_followup":
+            progress("phase106_amanda_verification")
+            progress("phase106_amanda_artifact_identity", artifact_identity(db))
+            progress("phase106_onboarding", onboarding_inventory(db))
         followup_audit = {"source_proof_gaps": gaps, "credit_inventory": finance}
     cumulative_nusd = ledger["priced_nusd"]
     worst_nusd = ledger["supervised_worst_case_nusd"]
@@ -579,7 +599,8 @@ def main() -> int:
         if mode == "checkpoint_audit":
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
-        elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached", "quality_audit"}:
+        elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached", "quality_audit",
+                      "quality_followup_plan", "quality_followup"}:
             report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"],
                             quality_mode=mode if mode.startswith("quality_") else "")
         else:

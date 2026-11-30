@@ -114,8 +114,27 @@ class QuestionRecovery:
         if max(task[-1] for task in self.tasks.values()) > REQUEST_CEILING_NUSD:
             raise ValueError("A planned request exceeds its approved ceiling")
         job_id = self.job["id"]
-        env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id}
         ledger = RecoveryLedger(self.db, job_id, self.trial.source_sha256, os.environ["GITHUB_RUN_ID"])
+        self.infer(self.tasks, private_prefix, progress, ledger)
+        after = reconcile_ledger(self.db)
+        extra = extension_usage(self.db)
+        before = ledger.before
+        return {
+            "requests": after["trial_reservations"] - before["trial_reservations"] + extra["reservations"],
+            "successful_responses": after["trial_provider_successes"] - before["trial_provider_successes"]
+            + extra["provider_successes"],
+            "input_tokens": after["trial_input_tokens"] - before["trial_input_tokens"] + extra["input_tokens"],
+            "output_tokens": after["trial_output_tokens"] - before["trial_output_tokens"] + extra["output_tokens"],
+            "new_priced_nusd": after["trial_priced_nusd"] - before["trial_priced_nusd"] + extra["priced_nusd"],
+            "cumulative_priced_nusd": after["priced_nusd"] + extra["priced_nusd"],
+            "uncertain_charges": after["uncertain_charges"] + extra["uncertain_charges"],
+            "worst_cumulative_nusd": ledger.worst,
+            "provider_errors": dict(Counter(self.provider_errors.values())),
+        }
+
+    def infer(self, tasks, private_prefix, progress, ledger):
+        job_id = self.job["id"]
+        env = {**os.environ, "MEMO_LUNA_BOUND_JOB": job_id, "MEMO_JOB_ID": job_id}
         interpreter = OpenAIInterpreter(ledger, env, job_id=job_id)
         blocked = Event()
         deadline = time.monotonic() + 26 * 60
@@ -142,26 +161,12 @@ class QuestionRecovery:
             return key, response.value, None
 
         with ThreadPoolExecutor(max_workers=3) as workers:
-            for key, outcome, failure in workers.map(assess, self.tasks.items()):
+            for key, outcome, failure in workers.map(assess, tasks.items()):
                 if failure:
                     self.provider_errors[key] = failure
                 else:
                     self.results[key] = outcome
-        after = reconcile_ledger(self.db)
-        extra = extension_usage(self.db)
-        before = ledger.before
-        return {
-            "requests": after["trial_reservations"] - before["trial_reservations"] + extra["reservations"],
-            "successful_responses": after["trial_provider_successes"] - before["trial_provider_successes"]
-            + extra["provider_successes"],
-            "input_tokens": after["trial_input_tokens"] - before["trial_input_tokens"] + extra["input_tokens"],
-            "output_tokens": after["trial_output_tokens"] - before["trial_output_tokens"] + extra["output_tokens"],
-            "new_priced_nusd": after["trial_priced_nusd"] - before["trial_priced_nusd"] + extra["priced_nusd"],
-            "cumulative_priced_nusd": after["priced_nusd"] + extra["priced_nusd"],
-            "uncertain_charges": after["uncertain_charges"] + extra["uncertain_charges"],
-            "worst_cumulative_nusd": ledger.worst,
-            "provider_errors": dict(Counter(self.provider_errors.values())),
-        }
+                    self.tasks[key] = tasks[key]
 
     def apply(self, draft, record, ref, key):
         if key not in self.results:

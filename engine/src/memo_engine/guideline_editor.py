@@ -106,6 +106,23 @@ def equivalent_reading(observed: dict, proposed: dict) -> bool:
     )
 
 
+_NO_CHANGE = frozenset({"", "none", "n/a", "unchanged", "no change", "no changes", "no readings", "no changes needed"})
+
+
+def unchanged_reading(labels: dict, reading: dict) -> bool:
+    observed = labels.get(reading["observation"])
+    if observed is not None:
+        return equivalent_reading(observed, reading)
+    # A schema placeholder contains no source assertion. A lost short label
+    # is also harmless for an unchanged reading with one exact source match.
+    if all((reading.get(field) or "").strip().lower().rstrip(".") in _NO_CHANGE
+           for field in ("observation", "transcription", "normalized_math")):
+        return True
+    return bool(reading["transcription"].strip()) and sum(
+        equivalent_reading(observed, reading) for observed in labels.values()
+    ) == 1
+
+
 def source_span(text: str, quote: str) -> tuple[int, int] | None:
     content, fragment = _compact(text), _compact(quote)
     start = content.find(fragment)
@@ -152,8 +169,7 @@ def bind_editor_result(draft: dict, outcome: dict, labels: dict, explicit: dict,
     if sorted(outcome["explicit_awards"]) != sorted(explicit):
         reasons.append("editor_source_awards_not_preserved")
     for row in outcome["readings"]:
-        observed = labels.get(row["observation"])
-        if observed is None or not equivalent_reading(observed, row):
+        if not unchanged_reading(labels, row):
             reasons.append("editor_readings_need_independent_check")
             break
     selected = [copy.deepcopy(point) for point in explicit.values()]

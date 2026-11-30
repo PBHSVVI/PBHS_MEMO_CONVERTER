@@ -150,6 +150,38 @@ def _eligible_scheme(question: dict, selected: list[dict], solution_ids: set[str
                                   diagram_ids=set(), figure_ids=set())["reasons"]
 
 
+def _bind_editor_alternatives(question: dict, points: list[dict]) -> list[dict]:
+    """Resolve a provider branch namespace only when owned source links prove a bijection."""
+    branches = _split_alternative_segments(question.get("visual_solution_segments", []))
+    provider_branches = {point["alternative"] for point in points}
+    if len(branches) < 2 or len(provider_branches) != len(branches) or provider_branches == set(range(len(branches))):
+        return points
+    source_ids = [
+        {segment.get("interpretation_evidence_id") or segment.get("evidence_id") for segment in branch}
+        for branch in branches
+    ]
+    mapping = {}
+    for provider in provider_branches:
+        group = [point for point in points if point["alternative"] == provider]
+        links = {link for point in group for link in point["solution_evidence_ids"]}
+        owner = [index for index, ids in enumerate(source_ids) if links and links <= ids]
+        if len(owner) != 1 or any(point["category"] == "explicit" and provider != owner[0] for point in group):
+            return points
+        mapping[provider] = owner[0]
+    if len(set(mapping.values())) != len(branches):
+        return points
+    rebound = []
+    for point in points:
+        alternative = mapping[point["alternative"]]
+        if alternative == point["alternative"]:
+            rebound.append(point)
+        else:
+            updated = {**point, "alternative": alternative}
+            updated["criterion_id"] = _id({key: value for key, value in updated.items() if key != "criterion_id"})
+            rebound.append(updated)
+    return rebound
+
+
 def _legacy_selection(draft: dict, outcome: dict) -> list[dict]:
     """Recover a complete attested draft when the v1 response uses observation IDs."""
     wanted = outcome.get("selected_ids") or []
@@ -381,6 +413,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
                 alternatives = len({p["alternative"] for p in proposed_points}) > 1
                 _apply_working(candidate, revised_candidate, observations, solution_ids & available_in_crop,
                                audit_key, preserve_source_alternatives=alternatives)
+                proposed_points = _bind_editor_alternatives(candidate, proposed_points)
                 editor_scheme = _scheme_diagnostic(
                     candidate, proposed_points, solution_ids, crop_ids=available_in_crop, diagram_ids=diagrams,
                     figure_ids=spatial_ids - uncertain_diagram_ids, strict_spans=True,

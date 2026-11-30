@@ -7,8 +7,8 @@ import pytest
 
 from engine.src.memo_engine import phase105_credit
 from engine.src.memo_engine.ai_router import ProviderError
-from engine.src.memo_engine.guideline_editor import bind_editor_result, equivalent_reading, question_packet
-from engine.src.memo_engine.guideline_verification import CHECKS, verify_guideline
+from engine.src.memo_engine.guideline_editor import bind_editor_result, equivalent_reading, question_packet, unchanged_reading
+from engine.src.memo_engine.guideline_verification import CHECKS, _bind_editor_alternatives, verify_guideline
 from engine.tests.test_phase85_openai import InMemoryPrivateStorage
 from engine.tests.test_phase85c_guideline import CROP, inputs
 
@@ -110,6 +110,31 @@ class LedgerStorage(InMemoryPrivateStorage):
 ])
 def test_equivalent_readings_keep_method_signs_and_instructions(before, after, same):
     assert equivalent_reading({"transcription": before}, {"transcription": after}) is same
+
+
+def test_editor_ignores_only_proved_noop_readings_with_unknown_labels():
+    known = {"O1": {"transcription": "x=3", "normalized_math": "x=3"}}
+    assert unchanged_reading(known, {"observation": "none", "transcription": "No changes.", "normalized_math": None})
+    assert unchanged_reading(known, {"observation": "unbound", "transcription": "x = 3", "normalized_math": "x=3"})
+    assert not unchanged_reading(known, {"observation": "unbound", "transcription": "x = 4", "normalized_math": "x=4"})
+    assert not unchanged_reading({**known, "O2": known["O1"]},
+                                 {"observation": "unbound", **known["O1"]})
+
+
+def test_editor_rebases_proved_branch_labels_without_moving_cross_branch_award():
+    question = {"visual_solution_segments": [
+        {"text": "source step", "evidence_id": "source", "kind": "math"},
+        {"text": "OR", "evidence_id": "label", "kind": "text"},
+        {"text": "alternate", "evidence_id": "alternate", "kind": "math"},
+    ]}
+    points = [
+        {"criterion_id": "old1", "category": "proposed", "alternative": 1, "solution_evidence_ids": ["source"]},
+        {"criterion_id": "old2", "category": "proposed", "alternative": 2, "solution_evidence_ids": ["alternate"]},
+    ]
+    rebound = _bind_editor_alternatives(question, points)
+    assert [row["alternative"] for row in rebound] == [0, 1]
+    mismatched = [points[0], {**points[1], "solution_evidence_ids": ["source", "alternate"]}]
+    assert _bind_editor_alternatives(question, mismatched) == mismatched
 
 
 def test_recovery_credit_preserves_legacy_ledger_and_fails_closed(monkeypatch):
