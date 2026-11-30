@@ -53,6 +53,9 @@ def setup_review(context):
             route.abort()
 
     context.route(REVIEW + "**", serve_review)
+    context.route(ROOT + "pbhs-design-tokens.css", lambda route: route.fulfill(
+        path="docs/pbhs-design-tokens.css", content_type="text/css"
+    ))
 
 
 def upload(page):
@@ -198,11 +201,14 @@ if __name__ == "__main__":
             page = context.new_page()
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("response", lambda response: errors.append(f"{response.status} {urlparse(response.url).path}")
+                    if not response.ok and response.status >= 400 else None)
             try:
                 {"upload": upload, "review": review, "download": download}[sys.argv[1]](page)
             except Exception as error:
+                technical = page.locator("#log").text_content(timeout=2_000) if page.locator("#log").count() else ""
                 (WORK / "browser-diagnostic.json").write_text(
-                    json.dumps({"error": str(error), "page_errors": errors, "url": page.url}),
+                    json.dumps({"error": str(error), "page_errors": errors, "url": page.url, "technical_log": technical}),
                     encoding="utf-8",
                 )
                 page.screenshot(path=WORK / f"browser-{sys.argv[1]}-failure.png", animations="disabled")
