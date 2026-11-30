@@ -55,6 +55,15 @@ def _math(block: dict) -> str:
     return str((block.get("math") or {}).get("canonical_latex") or "").strip()
 
 
+def _wrap_as_prose(block: dict, *, shared_context: bool = False) -> None:
+    source = str((block.get("math") or {}).get("source_text") or "").strip()
+    is_note = source.startswith("Note — ")
+    is_sentence = shared_context and re.match(r"^[A-Z][a-z]+(?:\s+[A-Za-z]{2,}){2,}\b", source)
+    if is_note or is_sentence:
+        block.update(type="note" if is_note else "prose", text=source)
+        block.pop("math", None)
+
+
 def _display_expression(block: dict, latex: str) -> None:
     block["math"]["canonical_latex"] = latex
 
@@ -122,6 +131,7 @@ def _assemble_working(branch: dict) -> None:
         )
     }
     for block in blocks:
+        _wrap_as_prose(block)
         evidence = set(block.get("visual_evidence_ids") or [])
         if block.get("type") == "prose" and evidence and evidence <= duplicates:
             continue
@@ -151,6 +161,17 @@ def present_memo(canonical: dict) -> dict:
     def visit(items: list[dict]) -> None:
         _substitution_symbols(items)
         for item in items:
+            if item.get("children"):
+                context = item.get("context_blocks") or []
+                # A source instruction pointing to an absent sketch does not
+                # form part of the displayed working. Keep captured figures.
+                has_figure = any(block.get("type") == "figure" for block in context)
+                item["context_blocks"] = [block for block in context if has_figure or not re.match(
+                    r"(?i)^(?:sketched|drawn|shown)\s+(?:above|below)\b",
+                    str((block.get("math") or {}).get("source_text") or block.get("text") or ""),
+                )]
+                for block in item["context_blocks"]:
+                    _wrap_as_prose(block, shared_context=True)
             for branch in item.get("alternatives", []):
                 _assemble_working(branch)
             visit(item.get("children", []))

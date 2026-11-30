@@ -26,9 +26,16 @@ from engine.src.memo_engine.renderer import (
     _math_display_parts,
     _pandoc_math_bank,
     _prepare_latex,
+    _separate_math_lines,
     _same_marking_scheme,
     render_outputs,
 )
+
+
+def test_packed_working_breaks_between_equations_but_not_inside_coordinates_or_intervals():
+    latex = r"A(-4;0);x\in(-\infty;4];\frac{1}{2}=0{,}5"
+    assert _separate_math_lines(latex) == [r"A(-4;0)", r"x\in(-\infty;4]", r"\frac{1}{2}=0{,}5"]
+    assert _math_display_parts({"math": {"canonical_latex": latex}}).count(("text", "\n")) == 2
 
 
 def _mark(mark_type: str = "answer", descriptor: str = "answer") -> dict:

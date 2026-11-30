@@ -301,10 +301,39 @@ def _prepare_latex(latex: str) -> str:
     return value
 
 
+def _separate_math_lines(latex: str) -> list[str]:
+    """Split packed working at top-level semicolons, keeping coordinates and notes intact."""
+    parts = []
+    start = depth = 0
+    for index, character in enumerate(latex):
+        if index and latex[index - 1] == "\\":
+            continue
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+            if depth < 0:
+                return [latex]
+        elif character == ";" and depth == 0:
+            parts.append(latex[start:index].strip())
+            start = index + 1
+    parts.append(latex[start:].strip())
+    return parts if depth == 0 and all(parts) else [latex]
+
+
 def _math_display_parts(block: dict[str, Any]) -> list[tuple[str, str]]:
     math = block.get("math") or {}
     source = str(math.get("source_text") or "").strip()
     latex = str(math.get("canonical_latex") or "").strip()
+
+    lines = _separate_math_lines(latex)
+    if len(lines) > 1:
+        parts = []
+        for line in lines:
+            if parts:
+                parts.append(("text", "\n"))
+            parts.extend(_math_display_parts({"math": {"source_text": line, "canonical_latex": line}}))
+        return parts
 
     if re.match(r"^∴\s*[A-Za-z]{3,}\b", source) and latex.startswith("∴"):
         return [("text", source)]
