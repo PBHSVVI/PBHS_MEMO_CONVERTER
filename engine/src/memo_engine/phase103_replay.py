@@ -144,6 +144,7 @@ def inspect_comparison(db: SupabaseRest, trial: LunaTrial, comparison_run: str) 
     if [file["sha256"] for file in canonical["source"]["files"]] != [trial.source_sha256]:
         raise ValueError("Comparison belongs to another source")
     outcomes = []
+    contracts = []
     for row in verification["items"].values():
         provider = row.get("verification") or {}
         decision = provider.get("decision")
@@ -151,6 +152,50 @@ def inspect_comparison(db: SupabaseRest, trial: LunaTrial, comparison_run: str) 
             check for check in CHECKS if (provider.get("checks") or {}).get(check) is not True
         ]
         repair = _with_repairs(row["draft"], provider) if decision == "repairable" and not row.get("repaired") else None
+        admission = row["admission"]
+        if repair is not None or (decision == "verified" and not row["accepted"]) or row["question_id"] == "4.1.2":
+            draft = row["draft"]
+            solutions = {entry["evidence_id"]: f"S{index + 1}"
+                         for index, entry in enumerate(draft["observations"])
+                         if entry["evidence_id"] in draft["solution_ids"]}
+            selected = {item["id"] for item in admission["selected_ids"] if item["resolves_as_criterion"]}
+            scheme = admission["scheme"]
+            contracts.append({
+                "question": row["question_id"], "decision": decision,
+                "selection_mode": admission["selection_mode"],
+                "criterion_namespace": len(selected),
+                "solution_namespace": sum(item["resolves_as_solution_evidence"] for item in admission["selected_ids"]),
+                "explicit_points_preserved": admission["explicit_points_preserved"],
+                "open_source_instructions": len(admission["unresolved_source_instruction_ids"]),
+                "ambiguities_resolved": admission["ambiguities_resolved"],
+                "branch_totals": scheme["branch_totals"],
+                "reasons": admission["rejection_reasons"],
+                "solution_kinds": {solutions[item["evidence_id"]]: item["kind"] for item in draft["observations"]
+                                   if item["evidence_id"] in solutions},
+                "alternative_markers": [
+                    {"solution_label": solutions[item["evidence_id"]],
+                     "position": "leading" if re.match(r"(?i)^\s*or\b", item["transcription"]) else "inline"}
+                    for item in draft["observations"] if item["evidence_id"] in solutions
+                    and re.search(r"\bor\b", item.get("transcription") or "", re.I)
+                ],
+                "criterion_links": [
+                    {"code": point.get("code"), "count": point.get("count"), "branch": point["alternative"],
+                     "solution_labels": [solutions.get(key, "unbound") for key in point["solution_evidence_ids"]]}
+                    for point in draft["criteria"] if point["criterion_id"] in selected
+                    or (admission["selection_mode"] == "legacy_solution_ids" and point["category"] != "ambiguous")
+                ],
+                "replacement_links": [
+                    {"code": point["code"], "count": point["count"], "branch": point["alternative"],
+                     "solution_labels": [solutions.get(key, "unbound") for key in point["solution_evidence_ids"]]}
+                    for point in provider.get("criteria", [])
+                ],
+                "proposed_readings": len(provider.get("readings", [])),
+                "proposed_figures": len(provider.get("figure_bounds", [])),
+                "outside_crop": sum(len(point["outside_verified_crop"]) for point in scheme["criteria"]),
+                "invalid_links": sum(len(point["invalid_links"]) for point in scheme["criteria"]),
+                "wrong_branch": sum(len(point["wrong_alternative_links"]) for point in scheme["criteria"]),
+                "duplicate_links": sum(len(point["duplicate_links"]) for point in scheme["criteria"]),
+            })
         outcomes.append({
             "question": row["question_id"], "decision": decision, "admitted": row["accepted"],
             "failed_checks": missing,
@@ -164,6 +209,7 @@ def inspect_comparison(db: SupabaseRest, trial: LunaTrial, comparison_run: str) 
         "status": canonical["status"],
         "decisions": dict(Counter(row["decision"] for row in outcomes)),
         "questions": sorted(outcomes, key=lambda row: tuple(map(int, row["question"].split(".")))),
+        "admission_contracts": contracts,
         "exceptions_by_question": {
             category: sorted({identifier for ex in canonical["exceptions"] if ex["category"] == category
                               for identifier in ex["affected_ids"]})
