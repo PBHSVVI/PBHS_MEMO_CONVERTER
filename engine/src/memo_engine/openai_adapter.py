@@ -25,6 +25,7 @@ API_ROOT = "https://api.openai.com/v1"
 VISUAL_OUTPUT_LIMIT = 6250
 SEMANTIC_OUTPUT_LIMIT = 2048
 GUIDELINE_OUTPUT_LIMIT = 8192
+PRIMARY_OUTPUT_LIMITS = {"primary": 12_288, "moderation": 9_216}
 # Standard, ordinary-context USD per million tokens, expressed as nUSD per token.
 INPUT_RATE, CACHED_RATE, CACHE_WRITE_RATE, OUTPUT_RATE = 100, 10, 125, 500
 
@@ -87,6 +88,11 @@ def _input_ceiling(prompt: str, transport_schema: dict[str, Any], image: bytes |
 
 def complete_guideline_ceiling(prompt: str, schema: dict[str, Any], crop: bytes) -> int:
     return _input_ceiling(prompt, _transport_schema(schema), crop) * CACHE_WRITE_RATE + GUIDELINE_OUTPUT_LIMIT * OUTPUT_RATE
+
+
+def primary_request_ceiling(stage: str, prompt: str, schema: dict[str, Any], crop: bytes, *, extra_bytes=0) -> int:
+    return ((_input_ceiling(prompt, _transport_schema(schema), crop) + extra_bytes) * CACHE_WRITE_RATE
+            + PRIMARY_OUTPUT_LIMITS[stage] * OUTPUT_RATE)
 
 
 def _token_count(values: dict[str, Any], key: str) -> int | None:
@@ -186,6 +192,8 @@ class OpenAIInterpreter:
         }.get(stage, ("memo_mark_semantics", SEMANTIC_OUTPUT_LIMIT))
         if complete_guideline:
             schema_name, output_limit = "memo_complete_guideline", GUIDELINE_OUTPUT_LIMIT
+        if stage in PRIMARY_OUTPUT_LIMITS:
+            schema_name, output_limit = f"memo_{stage}_source_guideline", PRIMARY_OUTPUT_LIMITS[stage]
         transport_schema = _transport_schema(schema)
         input_ceiling = _input_ceiling(prompt, transport_schema, image)
         # Reserve every input token at the highest enabled write price. Output
@@ -198,7 +206,7 @@ class OpenAIInterpreter:
         body = {
             "model": MODEL,
             "service_tier": "default",
-            "reasoning": {"effort": "medium" if complete_guideline else "low"},
+            "reasoning": {"effort": "medium" if complete_guideline or stage in PRIMARY_OUTPUT_LIMITS else "low"},
             "store": False,
             "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
             "truncation": "disabled",
@@ -212,7 +220,7 @@ class OpenAIInterpreter:
             raise ProviderError("VISUAL_PHASE_BUDGET_EXCEEDED", "The visual processing budget is exhausted.")
         reservation = self.ledger.reserve(stage, reserved)
         started = clock()
-        timeout_limit = 150.0 if complete_guideline else 75.0
+        timeout_limit = 150.0 if complete_guideline or stage in PRIMARY_OUTPUT_LIMITS else 75.0
         timeout = min(timeout_limit, deadline - started) if deadline is not None else timeout_limit
         if timeout <= 0:
             raise ProviderError("VISUAL_PHASE_BUDGET_EXCEEDED", "The visual processing budget is exhausted.")
@@ -247,8 +255,11 @@ class OpenAIInterpreter:
         model_verified = isinstance(model, str) and bool(re.fullmatch(r"gpt-6-luna(?:-\d{4}-\d{2}-\d{2})?", model))
         usage = _usage(payload)
         status = payload.get("status")
+        response_id = payload.get("id")
+        response_verified = isinstance(response_id, str) and bool(re.fullmatch(r"resp_[A-Za-z0-9_-]+", response_id))
         contract_ok = (
             model_verified and payload.get("service_tier") == "default" and usage
+            and (stage not in PRIMARY_OUTPUT_LIMITS or response_verified)
             and usage["input_tokens"] <= input_ceiling and usage["output_tokens"] <= output_limit
             and usage["estimated_upper_cost_nusd"] <= reserved
         )
@@ -283,6 +294,8 @@ class OpenAIInterpreter:
             "status": error.code if error else "success", "elapsed_ms": elapsed,
             "usage": usage, "quota": quota,
             "charged_budget_nusd": usage["estimated_upper_cost_nusd"] if contract_ok else reserved,
+            **({"usage_verified": bool(contract_ok), "response_id": response_id}
+               if stage in PRIMARY_OUTPUT_LIMITS else {}),
         })
         if error:
             raise error
@@ -348,3 +361,9 @@ class OpenAIInterpreter:
                            *, deadline: float) -> Response:
         return self._respond(stage="guideline_verify", prompt=prompt, schema=schema, image=crop,
                              mime=mime, complete_guideline=True, deadline=deadline)
+
+    def primary_guideline(self, stage: str, prompt: str, schema: dict[str, Any], crop: bytes, mime: str,
+                          *, deadline: float) -> Response:
+        if stage not in PRIMARY_OUTPUT_LIMITS or self.ledger.synthetic or not self.ledger.bound_trial_job_id:
+            raise ProviderError("OPENAI_POLICY_BLOCKED", "Primary interpretation requires a bound trial.")
+        return self._respond(stage=stage, prompt=prompt, schema=schema, image=crop, mime=mime, deadline=deadline)

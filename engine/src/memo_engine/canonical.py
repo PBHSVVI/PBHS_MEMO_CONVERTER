@@ -954,6 +954,7 @@ def _content_segments(
         "content_role": "figure",
         "source_ref": {"file_id": "source_1", "page": group.get("page")},
         "evidence_order": int(group.get("evidence_order") or 0),
+        "interpretation_evidence_id": group.get("primary_step_id"),
         "figure": {
             "asset_id": group.get("asset_id"),
             "semantic_role": "visual_answer",
@@ -1409,7 +1410,7 @@ def _marking_points_for_alternatives(
     """
     source_branch_count = max(1, len(alternative_blocks))
 
-    interpreted=qdata.get("marking_interpretation")
+    interpreted = qdata.get("primary_source_proof") or qdata.get("marking_interpretation")
     if interpreted and any(point.get("alternative",0) for point in qdata.get("mark_points") or []):
         raw_mark_branches=[""]*source_branch_count
         parsed_mark_branches=[[p for p in qdata["mark_points"] if p.get("alternative",0)==index] for index in range(source_branch_count)]
@@ -1670,6 +1671,8 @@ def _marking_points_for_alternatives(
                 if point.get("notation") == "constructed_verified":
                     mark["marking_provenance"] = {**provenance, "origin": "constructed_verified",
                                                   "verification_id": point.get("verification_id")}
+                    if point.get("primary_source_annotations"):
+                        mark["marking_provenance"]["source_annotations"] = point["primary_source_annotations"]
                 else:
                     mark["source_marking"] = {**provenance, "allocation_quote": point.get("source")}
                 mark["source_refs"]=point.get("source_refs") or mark["source_refs"]
@@ -1786,7 +1789,17 @@ def _build_item_tree(
                     }, *segments]
                 context_blocks = _blocks_from_segments(qid, "context", segments, issues)
             else:
-                source_branches = _split_alternative_segments(segments)
+                routes = qdata.get("primary_source_routes") if not qdata.get("content_override") else None
+                if routes:
+                    owned_steps = {segment.get("interpretation_evidence_id"): segment for segment in segments}
+                    if None in owned_steps or set(owned_steps) != {step for route in routes for step in route}:
+                        issues.append({"level": "red", "category": "primary_source_route_missing", "affected_id": qid,
+                                       "message": "Independently moderated source working is missing from its route."})
+                        source_branches = _split_alternative_segments(segments)
+                    else:
+                        source_branches = [[owned_steps[step] for step in route] for route in routes]
+                else:
+                    source_branches = _split_alternative_segments(segments)
                 alt_blocks = [
                     _blocks_from_segments(qid, "primary" if idx == 0 else f"or{idx}", branch, issues)
                     for idx, branch in enumerate(source_branches)
@@ -1847,6 +1860,8 @@ def _build_item_tree(
             item["marking_interpretation"]=qdata["marking_interpretation"]
             if qdata["marking_interpretation"].get("unconfirmed") or not computed or not evidence_summary or evidence_summary.get("status")!="present":
                 item["confidence"]={"score":0.5,"band":"amber","rationale":"Marking interpretation or source working requires teacher confirmation."}
+        if qdata is not None and qdata.get("primary_source_proof"):
+            item["primary_source_proof"] = qdata["primary_source_proof"]
         correction_origin = _correction_origin(qdata) if qdata else None
         if correction_origin is not None:
             item["correction_origin"] = correction_origin

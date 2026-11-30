@@ -31,19 +31,20 @@ FOLLOWUP_START = 224
 
 def financial_inventory(db):
     base, extra = reconcile_ledger(db), extension_usage(db)
+    followup = followup_usage(db)
+    followup_envelope = FOLLOWUP_COUNT * FOLLOWUP_CEILING_NUSD
+    base_policy = base["supervised_worst_case_nusd"] + EXTENSION_COUNT * REQUEST_CEILING_NUSD
     return {
-        "cumulative_priced_nusd": base["priced_nusd"] + extra["priced_nusd"],
-        "receipt_upper_nusd": base["accounted_upper_nusd"] + extra["accounted_upper_nusd"],
-        "uncertain_or_outstanding": base["uncertain_charges"] + extra["uncertain_charges"],
+        "cumulative_priced_nusd": base["priced_nusd"] + extra["priced_nusd"] + followup["priced_nusd"],
+        "receipt_upper_nusd": base["accounted_upper_nusd"] + extra["accounted_upper_nusd"] + followup["accounted_upper_nusd"],
+        "uncertain_or_outstanding": base["uncertain_charges"] + extra["uncertain_charges"] + followup["uncertain_charges"],
         "base_trial_requests": base["trial_reservations"],
         "phase105_extension_requests": extra["reservations"],
-        "policy_worst_nusd": base["supervised_worst_case_nusd"] + EXTENSION_COUNT * REQUEST_CEILING_NUSD,
+        "phase106_extension_requests": followup["reservations"],
+        "policy_worst_nusd": base_policy + (followup_envelope if followup["claimed"] else 0),
         "remaining_existing_trial_slots": base["available_trial_slots"],
         "proposed_reservations": FOLLOWUP_COUNT, "proposed_maximum_per_request_nusd": FOLLOWUP_CEILING_NUSD,
-        "proposed_policy_worst_nusd": (
-            base["supervised_worst_case_nusd"] + EXTENSION_COUNT * REQUEST_CEILING_NUSD
-            + FOLLOWUP_COUNT * FOLLOWUP_CEILING_NUSD
-        ),
+        "proposed_policy_worst_nusd": base_policy + followup_envelope,
     }
 
 

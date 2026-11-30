@@ -19,7 +19,7 @@ on:
       phase103_mode:
         description: Isolated Phase 10.3 branch replay mode
         type: choice
-        options: ['inspect', 'targeted', 'checkpoint_audit', 'admission_replay', 'quality_plan', 'quality_recovery', 'quality_cached', 'quality_audit', 'quality_followup_plan', 'quality_followup', 'quality_followup_cached']
+        options: ['inspect', 'targeted', 'checkpoint_audit', 'admission_replay', 'quality_plan', 'quality_recovery', 'quality_cached', 'quality_audit', 'quality_followup_plan', 'quality_followup', 'quality_followup_cached', 'primary_plan']
         default: 'inspect'
       phase103_source_run:
         description: Existing private comparison run for the read-only checkpoint audit
