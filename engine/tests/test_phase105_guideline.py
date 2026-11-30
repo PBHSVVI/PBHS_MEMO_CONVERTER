@@ -7,7 +7,7 @@ import pytest
 
 from engine.src.memo_engine import phase105_credit
 from engine.src.memo_engine.ai_router import ProviderError
-from engine.src.memo_engine.guideline_editor import bind_editor_result, question_packet
+from engine.src.memo_engine.guideline_editor import bind_editor_result, equivalent_reading, question_packet
 from engine.src.memo_engine.guideline_verification import CHECKS, verify_guideline
 from engine.tests.test_phase85_openai import InMemoryPrivateStorage
 from engine.tests.test_phase85c_guideline import CROP, inputs
@@ -89,6 +89,21 @@ class LedgerStorage(InMemoryPrivateStorage):
 
     def download_json(self, bucket, path):
         return self.objects[path]
+
+
+@pytest.mark.parametrize("before,after,same", [
+    ("x²−3", "$x^{2} - 3$", True),
+    (r"\left(\dfrac{a}{b}\right)", r"(\frac{a}{b})", True),
+    ("1 ≤ x", r"1\leq x", True),
+    ("x²−3", "x²+3", False),
+    ("(x−3)(x+3)", "x²−9", False),
+    (r"\pi x", r"\pix", False),
+    ("P(1,2)", "P(1.2)", False),
+    ("x_2", "X_2", False),
+    ("do not round", "round", False),
+])
+def test_equivalent_readings_keep_method_signs_and_instructions(before, after, same):
+    assert equivalent_reading({"transcription": before}, {"transcription": after}) is same
 
 
 def test_recovery_credit_preserves_legacy_ledger_and_fails_closed(monkeypatch):

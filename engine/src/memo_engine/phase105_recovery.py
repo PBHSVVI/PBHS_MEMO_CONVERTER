@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
+import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from threading import Event
 
+from jsonschema import Draft202012Validator
+
 from .ai_router import ProviderError
-from .guideline_editor import bind_editor_result, editor_schema, question_packet
+from .guideline_editor import bind_editor_result, editor_schema, equivalent_reading, question_packet
 from .guideline_verification import CHECKS, _with_repairs
 from .openai_adapter import OpenAIInterpreter, complete_guideline_ceiling
 from .openai_credit import BUCKET, reconcile_ledger
-from .phase105_credit import MAX_REQUESTS, REQUEST_CEILING_NUSD, RecoveryLedger, extension_usage, recovery_capacity
+from .phase105_credit import EXTENSION, MAX_REQUESTS, REQUEST_CEILING_NUSD, RecoveryLedger, extension_usage, recovery_capacity
 
 
 PHASE104_RUN = "46350455567"
@@ -85,7 +87,7 @@ class QuestionRecovery:
         ceiling = complete_guideline_ceiling(prompt, self.schema, crop)
         self.tasks[key] = (candidate, prompt, labels, explicit, ref, ceiling)
 
-    def plan(self, baseline):
+    def check_coverage(self, baseline):
         old = self.saved["items"]
         if (len(self.questions) != 36 or sum(q["printed_marks"] for q in self.questions) != 100
                 or len({q["question_id"].split(".")[0] for q in self.questions}) != 7
@@ -93,6 +95,9 @@ class QuestionRecovery:
                 or any(old[key]["accepted"] != row["accepted"] for key, row in baseline["items"].items())
                 or set(self.tasks) != self.pending or len(self.tasks) != MAX_REQUESTS):
             raise ValueError("Recovery does not match the qualified 36-item baseline")
+
+    def plan(self, baseline):
+        self.check_coverage(baseline)
         base, _, worst = recovery_capacity(self.db)
         caps = [task[-1] for task in self.tasks.values()]
         return {
@@ -168,6 +173,29 @@ class QuestionRecovery:
         points, reasons = bind_editor_result(candidate, outcome, labels, explicit, CHECKS)
         return candidate, outcome, points, reasons
 
+    def reuse(self, baseline, recovery_run):
+        self.check_coverage(baseline)
+        if not re.fullmatch(r"\d{1,20}", recovery_run):
+            raise ValueError("An exact private response run is required")
+        claim = self.db.download_json(BUCKET, f"{EXTENSION}/claim.json")
+        if (claim["run_id"] != recovery_run or claim["job_id"] != self.job["id"]
+                or claim["source_sha256"] != self.trial.source_sha256):
+            raise ValueError("The recovery response run does not match the original claim")
+        prefix = f"{self.trial.owner_id}/phase105-comparisons/{recovery_run}"
+        cached = self.db.download_json(BUCKET, f"{prefix}/verification.json")
+        if set(cached["items"]) != set(baseline["items"]):
+            raise ValueError("The saved recovery generation is incomplete")
+        validator = Draft202012Validator(self.schema)
+        for key, (candidate, _, _, _, ref, _) in self.tasks.items():
+            saved = self.db.download_json(BUCKET, f"{prefix}/editor/{key}.json")
+            if (saved["draft_digest"] != key or saved["candidate"] != candidate
+                    or saved["source_crop_digest"] != self.assets[ref]["sha256"]
+                    or not validator.is_valid(saved["response"])
+                    or saved["response"] != cached["items"][key]["editor"]["outcome"]):
+                raise ValueError("A saved complete response differs from its original source and draft")
+            self.results[key] = saved["response"]
+        return cached
+
     def outcomes(self, verification):
         return [
             {
@@ -176,6 +204,11 @@ class QuestionRecovery:
                 "decision": (row.get("editor") or {}).get("outcome", {}).get("decision"),
                 "reasons": (row.get("editor") or row["admission"])["rejection_reasons"],
                 "provider_error": self.provider_errors.get(key),
+                "material_reading_differences": sum(
+                    reading["observation"] not in self.tasks[key][2]
+                    or not equivalent_reading(self.tasks[key][2][reading["observation"]], reading)
+                    for reading in self.results.get(key, {}).get("readings", [])
+                ),
             }
             for key, row in verification["items"].items()
         ]

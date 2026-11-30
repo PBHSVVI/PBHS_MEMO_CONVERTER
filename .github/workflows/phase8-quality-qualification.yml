@@ -19,10 +19,14 @@ on:
       phase103_mode:
         description: Isolated Phase 10.3 branch replay mode
         type: choice
-        options: ['inspect', 'targeted', 'checkpoint_audit', 'admission_replay', 'quality_plan', 'quality_recovery']
+        options: ['inspect', 'targeted', 'checkpoint_audit', 'admission_replay', 'quality_plan', 'quality_recovery', 'quality_cached']
         default: 'inspect'
       phase103_source_run:
         description: Existing private comparison run for the read-only checkpoint audit
+        type: string
+        required: false
+      phase105_response_run:
+        description: Exact private recovery run for zero-inference admission replay
         type: string
         required: false
 
@@ -64,14 +68,14 @@ jobs:
             sudo apt-get install -y -qq tesseract-ocr
           fi
       - name: Install private comparison renderer
-        if: github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && (inputs.phase103_mode == 'targeted' || inputs.phase103_mode == 'quality_recovery')
+        if: github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && (inputs.phase103_mode == 'targeted' || inputs.phase103_mode == 'quality_recovery' || inputs.phase103_mode == 'quality_cached')
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update -qq
           sudo apt-get install -y -qq pandoc libreoffice-writer fonts-dejavu fonts-liberation fonts-stix
       - name: Verify OpenAI access or perform bounded synthetic qualification
         env:
-          OPENAI_API_KEY: ${{ inputs.phase103_mode != 'admission_replay' && inputs.phase103_mode != 'checkpoint_audit' && inputs.phase103_mode != 'quality_plan' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_API_KEY: ${{ inputs.phase103_mode != 'admission_replay' && inputs.phase103_mode != 'checkpoint_audit' && inputs.phase103_mode != 'quality_plan' && inputs.phase103_mode != 'quality_cached' && secrets.OPENAI_API_KEY || '' }}
           MEMO_OPENAI_ORGANIZATION: ${{ vars.MEMO_OPENAI_ORGANIZATION }}
           MEMO_OPENAI_PROJECT: ${{ vars.MEMO_OPENAI_PROJECT }}
           MEMO_OPENAI_ENABLED: ${{ (inputs.openai_check == 'access' || inputs.openai_check == 'synthetic') && 'true' || vars.MEMO_OPENAI_ENABLED }}
@@ -84,6 +88,7 @@ jobs:
           PHASE103_REPLAY: ${{ github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && inputs.openai_check == 'trial_recovery' }}
           PHASE103_MODE: ${{ inputs.phase103_mode }}
           PHASE103_SOURCE_RUN: ${{ inputs.phase103_source_run }}
+          PHASE105_RESPONSE_RUN: ${{ inputs.phase105_response_run }}
         run: |
           if [ "$PHASE103_REPLAY" = true ]; then
             python -m engine.src.memo_engine.phase103_replay

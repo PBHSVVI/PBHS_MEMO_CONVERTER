@@ -8,6 +8,7 @@ import re
 import unicodedata
 
 from .marking_interpretation import _id
+from .math_notation import normalize_visual_math
 
 
 EDITOR_PROMPT = """Independently moderate one complete Mathematics memo item. Check this focused original
@@ -72,6 +73,39 @@ def _compact(value: str | None) -> str:
     return "".join(unicodedata.normalize("NFC", value or "").split())
 
 
+_SUPERSCRIPT = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+
+
+def _notation_key(value: str | None) -> tuple[str, str]:
+    """Compare spelling of the same working, without algebraic simplification."""
+    if not value:
+        return "", ""
+    raw = value.strip().replace("−", "-")
+    if re.fullmatch(r"\$[^$]+\$", raw):
+        raw = raw[1:-1]
+    elif re.fullmatch(r"\\\(.+\\\)", raw):
+        raw = raw[2:-2]
+    raw = re.sub(r"\\(?:dfrac|tfrac)\b", lambda _: r"\frac", raw)
+    raw = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda match: "^{" + match[0].translate(_SUPERSCRIPT) + "}", raw)
+    normalized, issue = normalize_visual_math(raw)
+    if issue or normalized is None:
+        return "literal", _compact(value)
+    normalized = re.sub(r"\\(?:left|right)\s*(?=[()\[\]|])", "", normalized)
+    normalized = re.sub(r"(\\(?:leq|geq|neq|in|notin|cup|cap|times|div|pm|pi|theta|sigma|to|Rightarrow|therefore))\{\}",
+                        r"\1 ", normalized)
+    normalized = re.sub(r"\\([A-Za-z]+)", r"⟦\1⟧", normalized)
+    normalized = re.sub(r"([_^])\{([0-9a-zA-Z])\}", r"\1\2", normalized)
+    return "normalized", _compact(normalized)
+
+
+def equivalent_reading(observed: dict, proposed: dict) -> bool:
+    return (
+        _notation_key(proposed["transcription"]) == _notation_key(observed["transcription"])
+        and _notation_key(proposed.get("normalized_math") or proposed["transcription"])
+        == _notation_key(observed.get("normalized_math") or observed["transcription"])
+    )
+
+
 def source_span(text: str, quote: str) -> tuple[int, int] | None:
     content, fragment = _compact(text), _compact(quote)
     start = content.find(fragment)
@@ -119,8 +153,7 @@ def bind_editor_result(draft: dict, outcome: dict, labels: dict, explicit: dict,
         reasons.append("editor_source_awards_not_preserved")
     for row in outcome["readings"]:
         observed = labels.get(row["observation"])
-        if observed is None or any(_compact(row[field]) != _compact(observed[field])
-                                   for field in ("transcription", "normalized_math")):
+        if observed is None or not equivalent_reading(observed, row):
             reasons.append("editor_readings_need_independent_check")
             break
     selected = [copy.deepcopy(point) for point in explicit.values()]

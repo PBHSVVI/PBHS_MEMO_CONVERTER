@@ -407,6 +407,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
                     "max_repairs": request_plan["repairs"]} if targeted else {})
     quality = None
     quality_financials = None
+    prior_quality = None
     if quality_mode:
         from .phase105_recovery import QuestionRecovery
 
@@ -416,8 +417,16 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
             copy.deepcopy(marked), normalized, visual, load_crop=crop_bytes.__getitem__,
             verifier=None, cached=stored["guideline_verification"], editor=quality.prepare,
         )
-        request_plan = quality.plan(prepare)
-        progress("quality_request_plan", request_plan)
+        if quality_mode == "quality_cached":
+            prior_quality = quality.reuse(prepare, os.environ["PHASE105_RESPONSE_RUN"])
+            progress("quality_responses_reused", {"count": len(quality.results)})
+            run_id = os.environ["GITHUB_RUN_ID"]
+            if not re.fullmatch(r"\d{1,20}", run_id):
+                raise ValueError("Invalid private replay run")
+            private_prefix = f"{trial.owner_id}/phase105-comparisons/{run_id}"
+        else:
+            request_plan = quality.plan(prepare)
+            progress("quality_request_plan", request_plan)
         if quality_mode == "quality_recovery":
             run_id = os.environ["GITHUB_RUN_ID"]
             if not re.fullmatch(r"\d{1,20}", run_id) or os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
@@ -431,6 +440,10 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         verifier=verification_callback, cached=stored["guideline_verification"],
         checkpoint=verification_checkpoint, editor=quality.apply if quality else None, **verify_caps,
     )
+    if prior_quality and any(
+        row["accepted"] and not verification["items"][key]["accepted"] for key, row in prior_quality["items"].items()
+    ):
+        raise ValueError("Cached admission lost a previously approved question")
     if comparison_run:
         if (not all(q["cache_hit"] for q in marking["questions"])
                 or set(verification["items"]) != set(stored["guideline_verification"]["items"])):
@@ -446,7 +459,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         if canonical["status"] == "render_ready" and validation["passed"]:
             progress("private_render")
             output = _render_private(db, private_prefix, canonical, source, crops)
-    if quality_mode == "quality_recovery":
+    if quality_mode in {"quality_recovery", "quality_cached"}:
         db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
         db.upload_json(BUCKET, f"{private_prefix}/canonical.json", canonical, upsert=False)
         db.upload_json(BUCKET, f"{private_prefix}/validation.json", validation, upsert=False)
@@ -524,6 +537,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
             "replay_seconds": round(time.monotonic() - started, 2),
             "quality_financials": quality_financials,
             "quality_items": quality.outcomes(verification),
+            "saved_editor_responses_reused": len(quality.results) if prior_quality else 0,
         } if quality else {}),
     }
 
@@ -543,7 +557,7 @@ def main() -> int:
         if mode == "checkpoint_audit":
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
-        elif mode in {"admission_replay", "quality_plan", "quality_recovery"}:
+        elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached"}:
             report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"],
                             quality_mode=mode if mode.startswith("quality_") else "")
         else:
