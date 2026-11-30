@@ -21,6 +21,20 @@ local_credentials() {
   export MEMO_PHASE1010_LOCAL_PUBLIC="${PUBLISHABLE_KEY:-$ANON_KEY}"
   [[ "$MEMO_PHASE1010_LOCAL_URL" == 'http://127.0.0.1:54321' ]]
 }
+bootstrap_failure() {
+  python - "$1" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+log = Path(sys.argv[1]).read_text(errors="replace")
+lines = [line.strip() for line in log.splitlines() if re.search(
+    r"(?i)error\b|failed|invalid|SQLSTATE|denied|no space|unavailable|port is already allocated|not supported", line
+) and not re.search(r"(?i)token|password|apikey|api.?key|authorization|secret|sb_", line)]
+for line in lines[-9:]:
+    print("Private stack bootstrap: " + line[:280])
+PY
+}
 case "${1:-initial}" in
   cleanup) if [[ -d "$work/project" ]]; then cleanup; fi; exit 0 ;;
   review)
@@ -34,6 +48,7 @@ mkdir "$work"
 python -m acceptance.phase1010.isolate "$work/project"
 python -m acceptance.phase1010.execute source
 if ! isolated start -x studio,imgproxy,realtime,logflare,vector,postgres-meta,supavisor,edge-runtime > "$work/start.log" 2>&1; then
+  bootstrap_failure "$work/start.log"
   echo 'Isolated Supabase did not initialise.'
   exit 1
 fi
@@ -52,7 +67,11 @@ for attempt in $(seq 1 75); do
   [[ $(curl --max-time 4 -s -o /dev/null -w '%{http_code}' -X OPTIONS \
     -H 'Origin: http://127.0.0.1:5173' -H 'Access-Control-Request-Method: POST' \
     "$API_URL/functions/v1/dispatch-memo") =~ ^20[04]$ ]] && break
-  if [[ "$attempt" == 75 ]]; then echo 'Isolated authenticated dispatch route did not start.'; exit 1; fi
+  if [[ "$attempt" == 75 ]]; then
+    bootstrap_failure "$work/edge.log"
+    echo 'Isolated authenticated dispatch route did not start.'
+    exit 1
+  fi
   sleep 2
 done
 node acceptance/phase1010/upload.mjs
