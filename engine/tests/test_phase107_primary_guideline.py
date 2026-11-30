@@ -52,6 +52,7 @@ def moderate(document):
             "annotations": [{"id": row["id"], "reading": row["text"], "bbox": row["bbox"], "correct": True}
                             for row in document["annotations"]],
             "awards": [{"id": row["id"], "requirements": row["description"], "correct": True, "conditions_preserved": True,
+                        **{key: copy.deepcopy(row[key]) for key in ("code", "supports", "annotations", "condition")},
                         "routes": [route["id"] for route in document["routes"] if row["id"] in route["awards"]]}
                        for row in document["awards"]],
             "routes": [{"id": row["id"], "method": row["id"], "coherent": True} for row in document["routes"]]}
@@ -81,7 +82,9 @@ def interval():
 
 def test_distinct_mathematical_targets_can_share_one_line_but_same_target_cannot():
     document = proposal(
-        [step("calculation", "(x+2)(x-2) × (x+3)(x-4)", 0), step("final", "(x-2)(x+3)", 1)],
+        [step("calculation", "(x+2)(x-2)/(x-4) × (x+3)(x-4)/(x+2)", 0,
+              r"\frac{(x+2)(x-2)}{x-4}\times\frac{(x+3)(x-4)}{x+2}"),
+         step("final", "(x-2)(x+3)", 1)],
         [award("left_factor", "calculation", "(x+2)(x-2)"), award("reciprocal", "calculation", "×"),
          award("right_factor", "calculation", "(x+3)(x-4)"), award("simplified", "final", "(x-2)(x+3)", "A")],
     )
@@ -124,6 +127,9 @@ def test_an_unchanged_numeric_result_does_not_license_new_mathematics_or_unverif
     review = moderate(document)
     review["steps"][0]["reading"] = "-3 < x ≤ 8"
     assert "moderation_steps_evidence_differs" in validate_moderation(document, review)
+    review = moderate(document)
+    review["awards"][0]["supports"] = review["awards"][1]["supports"]
+    assert "moderation_award_or_route_unconfirmed" in validate_moderation(document, review)
 
 
 def test_arithmetic_and_teacher_decisions_never_enter_admission_from_flags():
@@ -132,6 +138,17 @@ def test_arithmetic_and_teacher_decisions_never_enter_admission_from_flags():
     document.update(decision="teacher_decision", issue="Original values contradict the printed task",
                     teacher_suggestion="Confirm the intended starting value", teacher_consequence="Updates dependent marks")
     assert validate_proposal(document, {"allocation": 1, "prior_family_context": []}, {}) == ["teacher_decision"]
+    packet = {"allocation": 1, "prior_family_context": [], "crop_sha256": "source"}
+    review = moderate(document)
+    result = evaluate(({}, packet, {}, {}, b"synthetic", "item", "primary", "moderation ", {}),
+                      editor=lambda _: (document, {}), moderator=lambda _: (review, {}),
+                      checkpoint=lambda *_: None)
+    assert not result["admitted"] and "teacher_review" not in result
+    review.update(decision="teacher_decision", reason="The written and printed values conflict.")
+    result = evaluate(({}, packet, {}, {}, b"synthetic", "item", "primary", "moderation ", {}),
+                      editor=lambda _: (document, {}), moderator=lambda _: (review, {}),
+                      checkpoint=lambda *_: None)
+    assert not result["admitted"] and result["teacher_review"]["crop_sha256"] == "source"
 
 
 def test_shared_steps_are_stored_once_and_canonical_only_counts_one_alternative():
@@ -167,3 +184,10 @@ def test_shared_steps_are_stored_once_and_canonical_only_counts_one_alternative(
     assert all(alt["marks_computed"] == 3 and all(mark["applies_to_block_ids"] for mark in alt["marking_points"])
                for alt in item["alternatives"])
     assert validation["handoff_ready"], validation
+    normalized["content"]["pages"][0]["effective_text"] = normalized["content"]["pages"][0]["effective_text"].replace("TOTAL: 3", "TOTAL: 4")
+    blocked, validation, _ = build_canonical_memo(
+        {"id": normalized["job_id"], "source_filename": "fixture.pdf", "source_mime": "application/pdf"},
+        {"source": {"sha256": "synthetic", "detected_kind": "pdf", "detected_mime": "application/pdf", "size_bytes": 1}},
+        normalized, structure, interpret_semantics(structure), b"%PDF-synthetic",
+    )
+    assert blocked["status"] != "render_ready" and not validation["handoff_ready"]

@@ -17,6 +17,7 @@ CREATE TABLE memo_credit.account (
     history_uncertain bigint NOT NULL CHECK (history_uncertain >= 0),
     legacy_headroom bigint NOT NULL CHECK (legacy_headroom >= 0),
     allowed_items text[] NOT NULL CHECK (cardinality(allowed_items) BETWEEN 1 AND 5),
+    request_limits jsonb NOT NULL CHECK (jsonb_typeof(request_limits) = 'object'),
     not_before timestamptz NOT NULL,
     expires_at timestamptz NOT NULL CHECK (expires_at > not_before),
     revision bigint NOT NULL DEFAULT 0,
@@ -85,6 +86,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE
     a memo_credit.account;
     b jsonb;
+    request_limit text;
 BEGIN
     -- The write serializes this allocation with all claims and settlements.
     -- Stronger transaction snapshots abort on a conflicting writer.
@@ -95,6 +97,10 @@ BEGIN
         OR proposed IS NULL OR proposed < 1 OR proposed > 250000000
         OR clock_timestamp() NOT BETWEEN a.not_before AND a.expires_at THEN
         RAISE EXCEPTION 'CREDIT_SCOPE_DENIED';
+    END IF;
+    request_limit := a.request_limits #>> ARRAY[item_key, request_purpose];
+    IF (request_limit ~ '^[0-9]{1,9}$') IS NOT TRUE OR proposed > request_limit::bigint THEN
+        RAISE EXCEPTION 'CREDIT_REQUEST_CAP_EXCEEDED';
     END IF;
     IF request_purpose = 'moderation' AND NOT EXISTS (
         SELECT 1 FROM memo_credit.receipt

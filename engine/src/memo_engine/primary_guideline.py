@@ -70,6 +70,15 @@ def _enum(*values):
     return {"type": "string", "enum": list(values)}
 
 
+def _support():
+    return _obj(step=ID, target=TEXT, occurrence={"type": "integer", "minimum": 1, "maximum": 24})
+
+
+def _condition():
+    return _obj(kind=_enum("none", "consistent_accuracy", "withhold"), preceding_steps=_arr(ID, 8),
+                previous_question=NULL_TEXT, source_annotation=NULL_TEXT, wording=TEXT)
+
+
 def proposal_schema():
     return _obj(
         decision=_enum("complete", "teacher_decision", "insufficient"),
@@ -80,12 +89,7 @@ def proposal_schema():
         routes=_arr(_obj(id=ID, steps=_arr(ID), awards=_arr(ID), alternative_annotation=NULL_TEXT), 4),
         awards=_arr(_obj(id=ID, code=_enum("M", "A", "CA", "F", "S", "R", "AO", "SF"), description=TEXT,
                          purpose=_enum("method", "result", "relation", "bounds", "formula", "statement", "reason", "figure"),
-                         supports=_arr(_obj(step=ID, target=TEXT,
-                                            occurrence={"type": "integer", "minimum": 1, "maximum": 24}), 8),
-                         annotations=_arr(ID, 8),
-                         condition=_obj(kind=_enum("none", "consistent_accuracy", "withhold"),
-                                        preceding_steps=_arr(ID, 8), previous_question=NULL_TEXT,
-                                        source_annotation=NULL_TEXT, wording=TEXT))),
+                         supports=_arr(_support(), 8), annotations=_arr(ID, 8), condition=_condition())),
     )
 
 
@@ -97,7 +101,8 @@ def moderation_schema():
         steps=_arr(_obj(id=ID, reading=TEXT, latex=NULL_TEXT, bbox=BOX, correct={"type": "boolean"})),
         annotations=_arr(_obj(id=ID, reading=TEXT, bbox=BOX, correct={"type": "boolean"})),
         awards=_arr(_obj(id=ID, requirements=TEXT, routes=_arr(ID, 4), correct={"type": "boolean"},
-                         conditions_preserved={"type": "boolean"})),
+                         code=_enum("M", "A", "CA", "F", "S", "R", "AO", "SF"), supports=_arr(_support(), 8),
+                         annotations=_arr(ID, 8), condition=_condition(), conditions_preserved={"type": "boolean"})),
         routes=_arr(_obj(id=ID, method=TEXT, coherent={"type": "boolean"}), 4),
     )
 
@@ -153,19 +158,25 @@ def source_packet(question, structure, normalized, visual, crop):
         f"figure{i}": group for i, group in enumerate(question.get("spatial_visual_groups") or [], 1)
         if group.get("reliable") and group.get("rendered_asset_ref") == ref
     }
+    def owned_readings(identifier, asset_path):
+        return [row for row in visual["evidence"] if row.get("effective") is True
+                and str(row.get("owned_question_ref")) == identifier and row.get("rendered_asset_ref") == asset_path]
+
     packet = {
         "question": qid, "allocation": question["printed_marks"], "page": page,
         "crop_sha256": assets[0]["sha256"],
         "question_and_shared_stem": question_source(question, structure, normalized)[:4200],
         "prior_family_context": [
-            {"question": item["question_id"], "text": question_source(item, structure, normalized)[:500]}
+            {"question": item["question_id"], "text": question_source(item, structure, normalized)[:500],
+             "printed_marks": item.get("printed_marks"),
+             "earlier_working_hints": [(row.get("transcription") or "")[:240] for row in owned_readings(
+                 str(item["question_id"]), item.get("source_region_asset"))
+                 if row["kind"] in {"answer_working", "answer", "diagram_entry"}][:4]}
             for item in preceding[-4:]
         ],
         "recognition_hints": [
             {"kind": row["kind"], "text": (row.get("transcription") or "")[:500]}
-            for row in visual["evidence"]
-            if row.get("effective") is True and str(row.get("owned_question_ref")) == qid
-            and row.get("rendered_asset_ref") == ref
+            for row in owned_readings(qid, ref)
         ][:32],
         "figure_refs": list(figures),
     }
@@ -223,6 +234,14 @@ def validate_proposal(proposal, packet, figures):
         if (not award["description"].strip() or not award["supports"] or not references <= annotations.keys()
                 or len(references) != len(award["annotations"])):
             issues.add("invalid_award_reference")
+        if award["code"] in {"AO", "SF"} and not any(
+            re.match(rf"(?i)^\s*(?:\d+\s*)?{award['code']}\b", annotations[note]["text"])
+            for note in references & annotations.keys()
+        ):
+            issues.add("implicit_source_only_shorthand")
+        if ((award["code"] == "S" and award["purpose"] != "statement")
+                or (award["code"] == "R" and award["purpose"] != "reason")):
+            issues.add("invalid_geometry_shorthand")
         bindings[key] = []
         for support in award["supports"]:
             step = steps.get(support["step"])
@@ -322,7 +341,12 @@ def validate_moderation(proposal, review):
                     issues.add(f"moderation_{key}_evidence_differs")
             elif key == "awards":
                 routes = {route["id"] for route in proposal["routes"] if identifier in route["awards"]}
+                supports = lambda row: sorted((link["step"], _notation_key(link["target"]), link["occurrence"])
+                                              for link in row["supports"])
                 if (not found["correct"] or not found["conditions_preserved"] or not found["requirements"].strip()
+                        or found["code"] != source["code"] or supports(found) != supports(source)
+                        or sorted(found["annotations"]) != sorted(source["annotations"])
+                        or found["condition"] != source["condition"]
                         or set(found["routes"]) != routes or len(found["routes"]) != len(routes)):
                     issues.add("moderation_award_or_route_unconfirmed")
             elif not found["coherent"] or not found["method"].strip():

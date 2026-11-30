@@ -7,6 +7,8 @@ import os
 import time
 from datetime import UTC, datetime
 
+from jsonschema import Draft202012Validator
+
 from .canonical import build_canonical_memo
 from .openai_adapter import OpenAIInterpreter, primary_request_ceiling
 from .openai_credit import BUCKET
@@ -57,7 +59,13 @@ def _connect():
 
     dsn = os.environ["MEMO_PHASE107_CREDIT_DSN"]
     config = conninfo_to_dict(dsn)
-    if config.get("sslmode") != "verify-full" or config.get("user", "").split(".")[0] != "memo_phase107_worker":
+    project = "njrqiurqljwtuqrvguhj"
+    user, host = config.get("user"), config.get("host") or ""
+    direct = user == "memo_phase107_worker" and host == f"db.{project}.supabase.co"
+    pooled = (user == f"memo_phase107_worker.{project}" and host.endswith(".pooler.supabase.com")
+              and "," not in host)
+    if (config.get("sslmode") != "verify-full" or not (direct or pooled) or config.get("hostaddr")
+            or config.get("dbname") != "postgres"):
         raise ValueError("A restricted TLS-verified credit connection is required")
     return psycopg.connect(dsn, connect_timeout=10)
 
@@ -83,11 +91,21 @@ def evaluate(task, *, editor, moderator, checkpoint, preserve_original=False):
     proposal, editor_receipt = editor(editor_prompt)
     checkpoint("primary", {"packet": packet, "proposal": proposal, "provider": editor_receipt})
     issues = validate_proposal(proposal, packet, figures)
-    if issues:
+    if issues and issues != ["teacher_decision"]:
         return {"proposal": proposal, "issues": issues, "moderated": False, "admitted": False}
     moderated, moderator_receipt = moderator(moderator_prefix + packed(proposal))
     checkpoint("moderation", {"proposal_digest": fingerprint(proposal), "findings": moderated,
                               "provider": moderator_receipt, "crop_sha256": packet["crop_sha256"]})
+    if issues == ["teacher_decision"]:
+        unanimously_unresolved = (Draft202012Validator(moderation_schema()).is_valid(moderated)
+                                  and moderated["decision"] == "teacher_decision" and bool(moderated["reason"].strip()))
+        return {
+            "issues": ["teacher_decision"] if unanimously_unresolved else ["source_decision_not_independently_confirmed"],
+            "moderated": True, "admitted": False,
+            **({"teacher_review": {**{key: proposal[key] for key in (
+                "issue", "teacher_suggestion", "teacher_consequence", "steps", "routes", "awards")},
+                "crop_sha256": packet["crop_sha256"], "moderator_reason": moderated["reason"]}} if unanimously_unresolved else {}),
+        }
     target = copy.deepcopy(question) if preserve_original else question
     issues = project_admitted(target, proposal, moderated, packet, figures, proof=fingerprint([packet, proposal]))
     return {"issues": issues, "moderated": True, "admitted": not issues, "projected": target if not issues else None}
@@ -113,7 +131,8 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
         "additional_authorisation_nusd": PHASE_LIMIT,
         "maximum_requests": 2 * len(tasks),
         "proposed_envelopes_nusd": {qid: task[-1] for qid, task in tasks.items()},
-        "rolling_scope_item_keys": [task[5] for task in tasks.values()],
+        "rolling_scope_request_limits": {task[5]: task[-1] for task in tasks.values()},
+        "authorisation_window": {"not_before": trial.not_before.isoformat(), "expires_at": trial.expires_at.isoformat()},
         "combined_proposal_nusd": proposed,
         "plan_within_ceilings": 0 < proposed <= min(PHASE_LIMIT, finance["remaining_pilot_after_legacy_headroom_nusd"]),
         "trial_window_active": trial.not_before <= datetime.now(UTC) <= trial.expires_at,
@@ -122,6 +141,7 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
         "representatives": [{
             "question": qid, "marks": task[1]["allocation"], "page": task[1]["page"],
             "control_previously_admitted": baseline[qid]["accepted"],
+            "preexisting_structure_mark_count": len(task[0].get("mark_points") or []),
             "legacy_issues": (baseline[qid].get("editor") or baseline[qid]["admission"])["rejection_reasons"],
         } for qid, task in tasks.items()],
     }
@@ -155,6 +175,17 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
         result = evaluate(task, editor=lambda prompt: ask("primary", prompt, proposal_schema()),
                           moderator=lambda prompt: ask("moderation", prompt, moderation_schema()),
                           checkpoint=checkpoint)
+        if result.get("teacher_review"):
+            checkpoint("review", result["teacher_review"])
+        if result["admitted"]:
+            ref = task[3]["path"]
+            structure["exceptions"] = [row for row in structure["exceptions"] if not (
+                row.get("affected_id") == qid and row.get("category") in {
+                    "visual_evidence_uncertain", "visual_math_notation_uncertain",
+                } and row.get("suggestions") and all(
+                    suggestion.get("rendered_asset_ref") == ref for suggestion in row["suggestions"]
+                )
+            )]
         outcomes[qid] = {key: result[key] for key in ("issues", "moderated", "admitted")}
         progress("phase107_item", {"question": qid, **outcomes[qid]})
     semantic = interpret_semantics(structure, classifier=_offline_semantic)
