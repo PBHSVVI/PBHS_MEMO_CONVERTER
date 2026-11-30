@@ -293,9 +293,16 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
         prefix = f"{trial.owner_id}/phase108-comparisons/{prior_run}"
         batch = db.download_json(BUCKET, f"{prefix}/batch.json")
         for qid, row in batch.items():
-            if (qid in rows or qid in trusted or qid in decisions or row["item_key"] != tasks[qid][5]
+            if (qid in trusted or qid in decisions or row["item_key"] != tasks[qid][5]
                     or row["crop_sha256"] != tasks[qid][1]["crop_sha256"]):
                 raise ValueError("Saved batch overlaps or differs from its original source binding")
+            if qid in rows:
+                if qid not in review["items"] or "saved_model_evidence" in rows[qid]:
+                    raise ValueError("There are multiple saved results for the same source crop")
+                # An independent reading can resolve a verified transcript's
+                # mismatch with the source. Keep the original response auditable.
+                rows[qid]["saved_model_evidence"] = row
+                continue
             if not row["guideline"] and row["issues"] == ["empty_or_duplicate_award"] and row.get("moderation"):
                 checked = evaluate(row["primary"], lambda _: row["moderation"], lambda _: row.get("verification"), tasks[qid][1])
                 rows[qid] = {**row, **checked, "saved_admission_issues": row["issues"]}
