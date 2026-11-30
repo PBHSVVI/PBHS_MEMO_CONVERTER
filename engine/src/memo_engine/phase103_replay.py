@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -285,7 +286,9 @@ def _repair_packet_inventory(checkpoint: dict) -> list[dict]:
     return sorted(inventory, key=lambda row: tuple(map(int, row["question"].split("."))))
 
 
-def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False, comparison_run: str = "") -> dict:
+def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False, comparison_run: str = "",
+           quality_mode: str = "") -> dict:
+    started = time.monotonic()
     progress("authorisation")
     job = _bound_job(db, trial)
     job_id = job["id"]
@@ -402,10 +405,31 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
     )
     verify_caps = ({"max_calls": request_plan["guideline_verify"] + request_plan["repairs"],
                     "max_repairs": request_plan["repairs"]} if targeted else {})
+    quality = None
+    quality_financials = None
+    if quality_mode:
+        from .phase105_recovery import QuestionRecovery
+
+        progress("quality_plan")
+        quality = QuestionRecovery(db, trial, job, structure, visual, crop_bytes)
+        prepare = verify_guideline(
+            copy.deepcopy(marked), normalized, visual, load_crop=crop_bytes.__getitem__,
+            verifier=None, cached=stored["guideline_verification"], editor=quality.prepare,
+        )
+        request_plan = quality.plan(prepare)
+        progress("quality_request_plan", request_plan)
+        if quality_mode == "quality_recovery":
+            run_id = os.environ["GITHUB_RUN_ID"]
+            if not re.fullmatch(r"\d{1,20}", run_id) or os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+                raise ValueError("Paid recovery requires an original workflow dispatch")
+            trial.require_source(db, job, hashlib.sha256(source).hexdigest(), now=datetime.now(UTC))
+            private_prefix = f"{trial.owner_id}/phase105-comparisons/{run_id}"
+            quality_financials = quality.run(private_prefix, progress)
+            progress("quality_credit_reconciled", quality_financials)
     verification = verify_guideline(
         marked, normalized, visual, load_crop=crop_bytes.__getitem__,
         verifier=verification_callback, cached=stored["guideline_verification"],
-        checkpoint=verification_checkpoint, **verify_caps,
+        checkpoint=verification_checkpoint, editor=quality.apply if quality else None, **verify_caps,
     )
     if comparison_run:
         if (not all(q["cache_hit"] for q in marking["questions"])
@@ -422,7 +446,14 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         if canonical["status"] == "render_ready" and validation["passed"]:
             progress("private_render")
             output = _render_private(db, private_prefix, canonical, source, crops)
-    if comparison_run:
+    if quality_mode == "quality_recovery":
+        db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
+        db.upload_json(BUCKET, f"{private_prefix}/canonical.json", canonical, upsert=False)
+        db.upload_json(BUCKET, f"{private_prefix}/validation.json", validation, upsert=False)
+        if canonical["status"] == "render_ready" and validation["passed"]:
+            progress("private_render")
+            output = _render_private(db, private_prefix, canonical, source, crops)
+    elif comparison_run and not quality_mode:
         run_id = os.environ["GITHUB_RUN_ID"]
         if not re.fullmatch(r"\d{1,20}", run_id):
             raise ValueError("Invalid private replay run")
@@ -468,10 +499,14 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         "verification": verification["summary"],
         "observations": observations,
         "exception_categories": dict(Counter(e["category"] for e in canonical["exceptions"])),
-        "new_inference_requests": ledger["trial_reservations"] - original_ledger["trial_reservations"],
-        "new_input_tokens": ledger["trial_input_tokens"] - original_ledger["trial_input_tokens"],
-        "new_output_tokens": ledger["trial_output_tokens"] - original_ledger["trial_output_tokens"],
-        "new_priced_nusd": ledger["trial_priced_nusd"] - original_ledger["trial_priced_nusd"],
+        "new_inference_requests": quality_financials["requests"] if quality_financials else
+        ledger["trial_reservations"] - original_ledger["trial_reservations"],
+        "new_input_tokens": quality_financials["input_tokens"] if quality_financials else
+        ledger["trial_input_tokens"] - original_ledger["trial_input_tokens"],
+        "new_output_tokens": quality_financials["output_tokens"] if quality_financials else
+        ledger["trial_output_tokens"] - original_ledger["trial_output_tokens"],
+        "new_priced_nusd": quality_financials["new_priced_nusd"] if quality_financials else
+        ledger["trial_priced_nusd"] - original_ledger["trial_priced_nusd"],
         "requested_by_stage": dict(started_counts),
         "request_plan": request_plan,
         "saved_marking_packets_reused": sum(q["cache_hit"] for q in marking["questions"]),
@@ -485,6 +520,11 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         "priced_nusd": ledger["priced_nusd"],
         "supervised_worst_case_nusd": ledger["supervised_worst_case_nusd"],
         "live_job_unchanged": True,
+        **({
+            "replay_seconds": round(time.monotonic() - started, 2),
+            "quality_financials": quality_financials,
+            "quality_items": quality.outcomes(verification),
+        } if quality else {}),
     }
 
 
@@ -503,8 +543,9 @@ def main() -> int:
         if mode == "checkpoint_audit":
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
-        elif mode == "admission_replay":
-            report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"])
+        elif mode in {"admission_replay", "quality_plan", "quality_recovery"}:
+            report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"],
+                            quality_mode=mode if mode.startswith("quality_") else "")
         else:
             report = replay(db, trial, progress, targeted=mode == "targeted")
         progress("report", report)

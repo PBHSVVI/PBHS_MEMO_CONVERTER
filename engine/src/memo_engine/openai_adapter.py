@@ -24,6 +24,7 @@ from .visual_coordinates import openai_crop_pixels
 API_ROOT = "https://api.openai.com/v1"
 VISUAL_OUTPUT_LIMIT = 6250
 SEMANTIC_OUTPUT_LIMIT = 2048
+GUIDELINE_OUTPUT_LIMIT = 8192
 # Standard, ordinary-context USD per million tokens, expressed as nUSD per token.
 INPUT_RATE, CACHED_RATE, CACHE_WRITE_RATE, OUTPUT_RATE = 100, 10, 125, 500
 
@@ -77,6 +78,15 @@ def _image_token_ceiling(image: bytes) -> int:
     if patches > 30_000:
         raise ProviderError("OPENAI_IMAGE_LIMIT", "The question crop exceeds the bounded image size.")
     return patches * 2 + 2048
+
+
+def _input_ceiling(prompt: str, transport_schema: dict[str, Any], image: bytes | None) -> int:
+    text_ceiling = len(prompt.encode("utf-8")) + len(json.dumps(transport_schema).encode("utf-8")) + 2048
+    return text_ceiling + (_image_token_ceiling(image) if image is not None else 0)
+
+
+def complete_guideline_ceiling(prompt: str, schema: dict[str, Any], crop: bytes) -> int:
+    return _input_ceiling(prompt, _transport_schema(schema), crop) * CACHE_WRITE_RATE + GUIDELINE_OUTPUT_LIMIT * OUTPUT_RATE
 
 
 def _token_count(values: dict[str, Any], key: str) -> int | None:
@@ -167,16 +177,17 @@ class OpenAIInterpreter:
 
     def _respond(self, *, stage: str, prompt: str, schema: dict[str, Any],
                  image: bytes | None = None, mime: str | None = None,
+                 complete_guideline: bool = False,
                  deadline: float | None = None, clock: Callable[[], float] = time.monotonic) -> Response:
         schema_name, output_limit = {
             "visual": ("memo_visual_evidence", VISUAL_OUTPUT_LIMIT),
             "marking": ("memo_marking_interpretation", 4096),
             "guideline_verify": ("memo_guideline_verification", 4096),
         }.get(stage, ("memo_mark_semantics", SEMANTIC_OUTPUT_LIMIT))
+        if complete_guideline:
+            schema_name, output_limit = "memo_complete_guideline", GUIDELINE_OUTPUT_LIMIT
         transport_schema = _transport_schema(schema)
-        image_ceiling = _image_token_ceiling(image) if image is not None else 0
-        text_ceiling = len(prompt.encode("utf-8")) + len(json.dumps(transport_schema).encode("utf-8")) + 2048
-        input_ceiling = text_ceiling + image_ceiling
+        input_ceiling = _input_ceiling(prompt, transport_schema, image)
         # Reserve every input token at the highest enabled write price. Output
         # limits include reasoning tokens, so these are reserved exactly once.
         reserved = input_ceiling * CACHE_WRITE_RATE + output_limit * OUTPUT_RATE
@@ -187,7 +198,7 @@ class OpenAIInterpreter:
         body = {
             "model": MODEL,
             "service_tier": "default",
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "medium" if complete_guideline else "low"},
             "store": False,
             "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
             "truncation": "disabled",
@@ -201,7 +212,8 @@ class OpenAIInterpreter:
             raise ProviderError("VISUAL_PHASE_BUDGET_EXCEEDED", "The visual processing budget is exhausted.")
         reservation = self.ledger.reserve(stage, reserved)
         started = clock()
-        timeout = min(75.0, deadline - started) if deadline is not None else 75.0
+        timeout_limit = 150.0 if complete_guideline else 75.0
+        timeout = min(timeout_limit, deadline - started) if deadline is not None else timeout_limit
         if timeout <= 0:
             raise ProviderError("VISUAL_PHASE_BUDGET_EXCEEDED", "The visual processing budget is exhausted.")
 
@@ -331,3 +343,8 @@ class OpenAIInterpreter:
         from .guideline_verification import STYLE, VERIFY_PROMPT, verification_schema
         return self._respond(stage="guideline_verify", prompt=VERIFY_PROMPT + "\n" + STYLE + "\nSOURCE PACKET:\n"
                              + json.dumps(packet, ensure_ascii=False), schema=verification_schema(), image=crop, mime=mime)
+
+    def complete_guideline(self, prompt: str, schema: dict[str, Any], crop: bytes, mime: str,
+                           *, deadline: float) -> Response:
+        return self._respond(stage="guideline_verify", prompt=prompt, schema=schema, image=crop,
+                             mime=mime, complete_guideline=True, deadline=deadline)

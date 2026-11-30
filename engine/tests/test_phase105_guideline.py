@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import copy
+from types import SimpleNamespace
+
+import pytest
+
+from engine.src.memo_engine import phase105_credit
+from engine.src.memo_engine.ai_router import ProviderError
+from engine.src.memo_engine.guideline_editor import bind_editor_result, question_packet
+from engine.src.memo_engine.guideline_verification import CHECKS, verify_guideline
+from engine.tests.test_phase85_openai import InMemoryPrivateStorage
+from engine.tests.test_phase85c_guideline import CROP, inputs
+
+
+def proposal():
+    return {
+        "decision": "verified", "checks": dict.fromkeys(CHECKS, True), "ambiguities_resolved": True,
+        "reason": "", "explicit_awards": [], "readings": [],
+        "criteria": [
+            {"count": 1, "code": "M", "descriptor": "add the given terms", "alternative": 0,
+             "links": [{"observation": "O1", "span": "2+3"}]},
+            {"count": 1, "code": "A", "descriptor": "correct sum", "alternative": 0,
+             "links": [{"observation": "O1", "span": "=5"}]},
+        ],
+    }
+
+
+@pytest.mark.parametrize("defect,reason", [
+    (None, None),
+    ("overlap", "duplicate_award"),
+    ("fabricated", "editor_source_span_unverified"),
+    ("reading", "editor_readings_need_independent_check"),
+    ("ownership", "editor_invalid_evidence_link"),
+    ("unverified", "editor_checks_incomplete"),
+    ("source_issue", "editor_source_issue"),
+    ("wrong_total", "branch_total_mismatch"),
+])
+def test_complete_guideline_uses_existing_admission_gate(defect, reason):
+    structure, normalized, visual = inputs()
+    original = copy.deepcopy(visual)
+    outcome = proposal()
+    if defect == "overlap":
+        outcome["criteria"][1]["links"][0]["span"] = "+3=5"
+    elif defect == "fabricated":
+        outcome["criteria"][1]["links"][0]["span"] = "=9"
+    elif defect == "reading":
+        outcome["readings"] = [{"observation": "O1", "transcription": "2+3=6", "normalized_math": "2+3=6"}]
+    elif defect == "ownership":
+        outcome["criteria"][1]["links"][0]["observation"] = "not-from-this-crop"
+    elif defect == "unverified":
+        outcome["checks"]["explicit_instructions"] = False
+    elif defect == "source_issue":
+        outcome["decision"] = "source_issue"
+    elif defect == "wrong_total":
+        outcome["criteria"].pop()
+
+    cached = verify_guideline(copy.deepcopy(structure), normalized, visual, load_crop=lambda _: CROP,
+                              verifier=lambda *_: SimpleNamespace(value={
+                                  "decision": "repairable", "checks": dict.fromkeys(CHECKS, False),
+                                  "ambiguities_resolved": False, "reason": "", "selected_ids": [],
+                                  "criteria": [], "readings": [], "figure_bounds": [],
+                              }))
+
+    def editor(draft, record, ref, key):
+        prompt, labels, explicit = question_packet(draft, {"shared_stem": "Synthetic assessment"})
+        assert "Synthetic assessment" in prompt and '\"e0\"' not in prompt
+        selected, reasons = bind_editor_result(draft, outcome, labels, explicit, CHECKS)
+        return draft, outcome, selected, reasons
+
+    verified = verify_guideline(structure, normalized, visual, load_crop=lambda _: CROP, verifier=None,
+                                cached=cached, editor=editor)
+    row = next(iter(verified["items"].values()))
+    assert visual == original
+    if reason:
+        assert reason in row["editor"]["rejection_reasons"]
+        assert not row["accepted"] and not structure["questions"][0]["mark_points"]
+    else:
+        assert row["accepted"] and not structure["exceptions"]
+        points = structure["questions"][0]["mark_points"]
+        assert sum(point["count"] for point in points) == 2
+        assert [point["source_award_spans"]["e0"]["range"] for point in points] == [[0, 3], [3, 5]]
+
+
+class LedgerStorage(InMemoryPrivateStorage):
+    def _request_json(self, method, path, *, body):
+        prefix = body["prefix"] + "/"
+        return [{"name": key.removeprefix(prefix)} for key in self.objects if key.startswith(prefix)]
+
+    def download_json(self, bucket, path):
+        return self.objects[path]
+
+
+def test_recovery_credit_preserves_legacy_ledger_and_fails_closed(monkeypatch):
+    from engine.src.memo_engine import openai_credit
+
+    db = LedgerStorage()
+    baseline = {"supervised_worst_case_nusd": 1_706_409_600, "uncertain_charges": 0, "available_trial_slots": 2}
+    monkeypatch.setattr(phase105_credit, "reconcile_ledger", lambda _: baseline)
+    monkeypatch.setattr(openai_credit, "reconcile_ledger", lambda _: baseline)
+    # Reserve the exact earlier trial range without changing any prior receipt.
+    for i in range(100, 198):
+        db.objects[f"{openai_credit.LEDGER}/{i:03d}-reservation.json"] = {"historical": True}
+    original = dict(db.objects)
+    ledger = phase105_credit.RecoveryLedger(db, "bound", "digest", "01")
+    with pytest.raises(ProviderError, match="exceeds"):
+        ledger.reserve("guideline_verify", 10_000_001)
+    reservations = [ledger.reserve("guideline_verify", 6_000_000) for _ in range(26)]
+    assert [r.slot for r in reservations] == list(range(198, 224))
+    ledger.finish(reservations[-1], {"status": "success", "usage": {"estimated_cost_nusd": 5}, "charged_budget_nusd": 5})
+    extra = phase105_credit.extension_usage(db)
+    assert extra["reservations"] == 24 and extra["uncertain_charges"] == 23 and extra["priced_nusd"] == 5
+    assert {key: db.objects[key] for key in original} == original
+    with pytest.raises(ProviderError, match="exhausted"):
+        ledger.reserve("guideline_verify", 1)
+    with pytest.raises(ValueError, match="approved recovery capacity"):
+        phase105_credit.RecoveryLedger(db, "bound", "digest", "02")

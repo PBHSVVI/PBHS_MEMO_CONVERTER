@@ -73,7 +73,7 @@ def verification_schema() -> dict[str, Any]:
 
 
 def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[str], *,
-                       crop_ids: set[str], diagram_ids: set[str], figure_ids: set[str]) -> dict:
+                       crop_ids: set[str], diagram_ids: set[str], figure_ids: set[str], strict_spans: bool = False) -> dict:
     total = question.get("printed_marks")
     reasons = set()
     branches = _split_alternative_segments(question.get("visual_solution_segments", []))
@@ -101,13 +101,17 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
         wrong_branch = steps - branch_steps.get(branch, set()) if len(branches) > 1 else set()
         duplicates = set()
         for step in steps:
-            key = branch, code, step
-            for previous_steps in used.setdefault(key, []):
+            key = branch, None if strict_spans else code, step
+            span = criterion.get("source_award_spans", {}).get(step, {}).get("range")
+            for previous_steps, previous_span in used.setdefault(key, []):
                 # A preserved figure may anchor more than one award. Each
-                # award still needs its own distinct step or the figure alone.
-                if step not in figure_ids or steps == previous_steps:
+                # award still needs distinct evidence. The editor can identify
+                # two disjoint source spans on the same observation.
+                distinct_spans = span and previous_span and (
+                    span[1] <= previous_span[0] or previous_span[1] <= span[0])
+                if not distinct_spans and (strict_spans or step not in figure_ids or steps == previous_steps):
                     duplicates.add(step)
-            used[key].append(steps)
+            used[key].append((steps, span))
         if not steps or len(links) != len(steps) or invalid:
             reasons.add("invalid_solution_links")
         if outside:
@@ -124,6 +128,8 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
             reasons.add("invalid_mark_count")
         else:
             branch_totals[branch] += count
+            if strict_spans and criterion["category"] != "explicit" and count > len(steps):
+                reasons.add("grouped_awards_need_distinct_evidence")
         criteria.append({"criterion_id": identifier, "category": criterion.get("category"),
                          "alternative": branch, "solution_evidence_ids": sorted(steps),
                          "invalid_links": sorted(invalid), "outside_verified_crop": sorted(outside),
@@ -212,7 +218,8 @@ def _with_repairs(draft: dict, outcome: dict) -> dict | None:
 def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
                      load_crop: Callable[[str], bytes], verifier: Callable | None,
                      cached: dict | None = None, checkpoint: Callable | None = None,
-                     max_calls: int = MAX_VERIFICATION_CALLS, max_repairs: int = MAX_REPAIRS) -> dict:
+                     max_calls: int = MAX_VERIFICATION_CALLS, max_repairs: int = MAX_REPAIRS,
+                     editor: Callable | None = None) -> dict:
     """Admit constructed marks only after a separate image-based QA pass."""
     cached_by_key = (cached or {}).get("items", {}) if (cached or {}).get("version") == VERSION else {}
     audit = {"version": VERSION, "items": {}, "summary": {}}
@@ -363,6 +370,38 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         scheme = _scheme_diagnostic(question, selected, solution_ids, crop_ids=available_in_crop,
                                     diagram_ids=diagrams, figure_ids=spatial_ids - uncertain_diagram_ids)
         verified = not rejection_reasons and not scheme["reasons"]
+        if editor and not verified and not source_blocker and not question.get("content_override"):
+            recovery = editor(draft, record, ref, audit_key)
+            if recovery:
+                revised_candidate, proposal, proposed_points, editor_reasons = recovery
+                candidate = copy.deepcopy(question)
+                alternatives = len({p["alternative"] for p in proposed_points}) > 1
+                _apply_working(candidate, revised_candidate, observations, solution_ids & available_in_crop,
+                               audit_key, preserve_source_alternatives=alternatives)
+                editor_scheme = _scheme_diagnostic(
+                    candidate, proposed_points, solution_ids, crop_ids=available_in_crop, diagram_ids=diagrams,
+                    figure_ids=spatial_ids - uncertain_diagram_ids, strict_spans=True,
+                )
+                if pending_instructions:
+                    editor_reasons.append("source_instruction_unresolved")
+                preserved = already_accepted <= {point["criterion_id"] for point in proposed_points}
+                if not preserved:
+                    editor_reasons.append("explicit_points_not_preserved")
+                verified = not editor_reasons and not editor_scheme["reasons"]
+                record["editor"] = {
+                    "outcome": proposal, "candidate": revised_candidate, "admitted": verified,
+                    "rejection_reasons": editor_reasons + editor_scheme["reasons"], "scheme": editor_scheme,
+                }
+                if verified:
+                    selection_mode = "source_grounded_editor"
+                    selected, scheme, rejection_reasons = proposed_points, editor_scheme, []
+                    selected_ids = {point["criterion_id"] for point in selected}
+                    verified_source = True
+                    revised, source_alternatives = revised_candidate, alternatives
+                    question["visual_solution_segments"] = candidate["visual_solution_segments"]
+                    summaries["editor_verified_questions"] += 1
+                else:
+                    summaries.update({f"rejection_{code}": 1 for code in record["editor"]["rejection_reasons"]})
         partial = []
         if not rejection_reasons and scheme["reasons"] == ["unavailable_spatial_evidence"] and set(scheme["branch_totals"]) == {0}:
             partial = [p for p, diagnostic in zip(selected, scheme["criteria"])
