@@ -21,6 +21,7 @@ from engine.src.memo_engine.semantic import build_semantic_plan
      r"P(MS\cap GT\cap BBT')=\frac{10}{250}=\frac{1}{25}=0.04"),
     (r"\\frac{6!\\times 2}{2!2!}=360", r"\frac{6!\times 2}{2!2!}=360"),
     (r"T=\text{R}12\,345{,}67", r"T=\text{R}12\,345{,}67"),
+    (r"2<-y\leq5", r"2<-y\leq5"),
 ])
 def test_confirmed_teacher_math_retains_source_and_single_latex_commands(source, canonical):
     refs = {"page": 2, "file_id": "source_1"}

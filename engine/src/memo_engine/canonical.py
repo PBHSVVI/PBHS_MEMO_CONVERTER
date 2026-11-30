@@ -1134,6 +1134,7 @@ def _blocks_from_segments(
         typed_math = teacher and (
             TEACHER_INTERVAL.fullmatch(text) or re.fullmatch(r"\$[^$]+\$", text) or text.startswith("\\")
             or (infix and infix[1] in SUPPORTED_LATEX_COMMANDS)
+            or re.match(r"^[+-]?(?:\d+(?:[.,]\d+)?|[A-Za-z])\s*[<>]\s*[+-]?(?:\d|[A-Za-z](?![A-Za-z]))", text)
         )
         if typed_math or _looks_math_like(text):
             try:
