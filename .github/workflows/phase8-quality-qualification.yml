@@ -84,6 +84,14 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y -qq tesseract-ocr
           fi
+      - name: Verify the Supabase database CA
+        run: |
+          ca="$RUNNER_TEMP/pbhs-supabase-ca.crt"
+          curl --fail --silent --show-error --max-time 30 \
+            'https://supabase-downloads.s3-ap-southeast-1.amazonaws.com/prod/ssl/prod-ca-2021.crt' \
+            --output "$ca"
+          printf '%s  %s\n' 700723581420dd1ac98fd7e9ac529f0ef210eadcaf87fc868a3ad7d114c2f3b7 "$ca" | sha256sum --check --status
+          printf 'PGSSLROOTCERT=%s\n' "$ca" >> "$GITHUB_ENV"
       - name: Verify the restricted TLS connection before inference
         env:
           MEMO_PHASE107_CREDIT_DSN: ${{ secrets.MEMO_PHASE107_CREDIT_DSN }}
