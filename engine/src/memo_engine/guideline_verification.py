@@ -76,10 +76,7 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
                        crop_ids: set[str], diagram_ids: set[str], figure_ids: set[str]) -> dict:
     total = question.get("printed_marks")
     reasons = set()
-    segments = sorted(
-        question.get("visual_solution_segments", []), key=lambda segment: int(segment.get("evidence_order") or 0),
-    )
-    branches = _split_alternative_segments(segments)
+    branches = _split_alternative_segments(question.get("visual_solution_segments", []))
     branch_steps = {
         index: {s.get("interpretation_evidence_id") or s.get("evidence_id") for s in branch}
         for index, branch in enumerate(branches)
@@ -352,8 +349,10 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
             structure["exceptions"] = [e for e in structure["exceptions"] if not (
                 e.get("category") == "essential_visual_preservation_required" and e.get("affected_id") == qid
                 and any(s.get("rendered_asset_ref") == ref for s in e.get("suggestions", [])))]
-        if verified_source:
-            changed_count = _apply_working(question, revised, observations, solution_ids & available_in_crop, audit_key)
+        source_alternatives = verified_source and len({point["alternative"] for point in selected}) > 1
+        if source_alternatives:
+            changed_count = _apply_working(question, revised, observations, solution_ids & available_in_crop,
+                                           audit_key, preserve_source_alternatives=True)
             summaries["repaired_readings"] += changed_count
         spatial_ids = {identifier for group in question.get("spatial_visual_groups", []) if group.get("reliable")
                        for identifier in group.get("visual_evidence_ids", [])}
@@ -389,6 +388,9 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         record.update({"question_id": qid, "page": page, "source_crop_digest": assets.get(ref, {}).get("sha256"),
                        "source_block_index": question.get("source_block_index"), "source_offset": source_offset,
                        "accepted": bool(verified), "verified_constructed_count": 0})
+        if verified_source and not source_alternatives:
+            changed_count = _apply_working(question, revised, observations, solution_ids & available_in_crop, audit_key)
+            summaries["repaired_readings"] += changed_count
         if admitted:
             _apply_verified(question, interpretation, admitted, audit_key, complete=verified)
             record["verified_constructed_count"] = len(interpretation["constructed"])
@@ -471,7 +473,8 @@ def _apply_verified(question: dict, interpretation: dict, selected: list[dict], 
     question["computed_shorthand_marks"] = max(totals.values(), default=0)
 
 
-def _apply_working(question: dict, draft: dict, observations: list[dict], available: set[str], audit_key: str) -> int:
+def _apply_working(question: dict, draft: dict, observations: list[dict], available: set[str], audit_key: str,
+                   *, preserve_source_alternatives: bool = False) -> int:
     revised = {e["evidence_id"]: e for e in draft["observations"]}
     segments = question.setdefault("visual_solution_segments", [])
     by_id = {s.get("interpretation_evidence_id") or s.get("evidence_id"): s for s in segments}
@@ -482,7 +485,9 @@ def _apply_working(question: dict, draft: dict, observations: list[dict], availa
             continue
         row = revised[identifier]
         segment = by_id.get(identifier)
-        source_alternative_start = bool(re.match(r"(?i)^\s*OR\b", source.get("transcription") or ""))
+        source_alternative_start = preserve_source_alternatives and bool(
+            re.match(r"(?i)^\s*OR\b", source.get("transcription") or "")
+        )
         if segment is None:
             if source["kind"] not in {"answer", "answer_working"} or not row.get("transcription"):
                 continue
@@ -506,6 +511,8 @@ def _apply_working(question: dict, draft: dict, observations: list[dict], availa
                         "canonical_latex": math, "interpretation_evidence_id": identifier,
                         "verification_id": audit_key})
         changed += 1
+    if preserve_source_alternatives:
+        segments.sort(key=lambda segment: int(segment.get("evidence_order") or 0))
     return changed
 
 

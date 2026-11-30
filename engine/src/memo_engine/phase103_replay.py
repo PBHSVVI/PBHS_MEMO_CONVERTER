@@ -254,6 +254,37 @@ def _reuse_comparison(db, trial, job, comparison_run, visual, crop_bytes):
     return saved_marking, saved_verification
 
 
+def _repair_packet_inventory(checkpoint: dict) -> list[dict]:
+    inventory = []
+    for entry in checkpoint["items"].values():
+        outcome = entry["verification"]
+        draft = entry["draft"]
+        if outcome.get("decision") != "repairable" or entry.get("repaired"):
+            continue
+        revised = _with_repairs(draft, outcome)
+        if revised is None:
+            continue
+        previous = {e["evidence_id"]: e for e in draft["observations"]}
+        changed_math = sum(
+            re.sub(r"\s+", "", item.get("normalized_math") or "")
+            != re.sub(r"\s+", "", previous[item["evidence_id"]].get("normalized_math") or "")
+            for item in outcome["readings"]
+        )
+        def award_shapes(packet):
+            return Counter((p["count"], p["code"], p["alternative"], tuple(sorted(p["solution_evidence_ids"])))
+                           for p in packet["criteria"])
+
+        inventory.append({
+            "question": entry["question_id"],
+            "replacement_readings": len(outcome["readings"]),
+            "changed_normalized_math": changed_math,
+            "award_contract_changed": award_shapes(draft) != award_shapes(revised),
+            "figure_bounds_changed": bool(outcome["figure_bounds"]),
+            "independent_verification_required": True,
+        })
+    return sorted(inventory, key=lambda row: tuple(map(int, row["question"].split("."))))
+
+
 def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False, comparison_run: str = "") -> dict:
     progress("authorisation")
     job = _bound_job(db, trial)
@@ -380,6 +411,9 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         if (not all(q["cache_hit"] for q in marking["questions"])
                 or set(verification["items"]) != set(stored["guideline_verification"]["items"])):
             raise ValueError("Saved comparison replay changed a material checkpoint identity")
+        if any(previous["accepted"] and not verification["items"][key]["accepted"]
+               for key, previous in stored["guideline_verification"]["items"].items()):
+            raise ValueError("Saved comparison replay lost a previously admitted item")
     semantic = interpret_semantics(marked, classifier=semantic_callback)
     canonical, validation, _ = build_canonical_memo(job, ingestion, normalized, marked, semantic, source)
     if targeted:
@@ -442,6 +476,7 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         "request_plan": request_plan,
         "saved_marking_packets_reused": sum(q["cache_hit"] for q in marking["questions"]),
         "saved_verification_packets_reused": len(verification["items"]) if comparison_run else 0,
+        "unverified_repair_packets": _repair_packet_inventory(stored["guideline_verification"]) if comparison_run else [],
         "private_render": output,
         "remaining_review": sorted({(e["category"], str(identifier))
                                     for e in canonical["exceptions"] for identifier in e["affected_ids"] or ["document"]}),

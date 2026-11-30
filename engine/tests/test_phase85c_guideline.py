@@ -168,6 +168,19 @@ def test_duplicate_awards_still_fail_when_two_points_share_one_unsegmented_step(
     assert not structure["questions"][0]["mark_points"]
 
 
+def test_equivalent_answer_wording_does_not_create_an_unverified_award_branch():
+    structure, normalized, visual = inputs()
+    question = structure["questions"][0]
+    visual["evidence"].append({
+        **visual["evidence"][0], "evidence_id": "equivalent", "transcription": "OR 3+2=5",
+        "normalized_math": "3+2=5",
+    })
+    audit = verify_guideline(structure, normalized, visual, load_crop=lambda _: CROP, verifier=verify)
+    assert audit["summary"]["verified_questions"] == 1
+    assert question["computed_shorthand_marks"] == 2
+    assert not any(segment.get("source_alternative_start") for segment in question["visual_solution_segments"])
+
+
 def legacy_response(packet, crop, mime):
     result = verify(packet, crop, mime)
     result.value["selected_ids"] = packet["solution_ids"]
