@@ -33,8 +33,11 @@ def publish(db, prefix, filename, files):
         for name, body in files.items():
             target.writestr(name, body)
     data = archive.getvalue()
+    envelope = json.dumps({"zip_base64": base64.b64encode(data).decode("ascii")}).encode()
+    if len(envelope) > 50_000_000:
+        raise ValueError("The private comparison exceeds the existing Storage upload limit")
     path = f"{prefix}/{filename}"
-    db.upload_object(BUCKET, path, data, content_type="application/zip", upsert=False)
+    db.upload_object(BUCKET, path, envelope, content_type="application/json", upsert=False)
     signing = db._request_json("POST", f"/storage/v1/object/sign/{BUCKET}/{quote(path)}", body={"expiresIn": 1200})
     signed = urlsplit(signing["signedURL"])
     if signed.scheme or signed.netloc or signed.path != f"/object/sign/{BUCKET}/{path}":
@@ -72,7 +75,7 @@ def prior_evidence():
         raise ValueError("Phase 10.7 proposal inventory differs from the recorded run")
     files = {name: db.download_object(BUCKET, f"{original}/{name}") for name in sorted(names)}
     prefix = f"{trial.owner_id}/phase108-comparisons/{os.environ['GITHUB_RUN_ID']}"
-    return {"archived_responses": len(files), "sha256": publish(db, prefix, "phase107-evidence.zip", files)}
+    return {"archived_responses": len(files), "sha256": publish(db, prefix, "phase107-evidence.json", files)}
 
 
 if __name__ == "__main__":
