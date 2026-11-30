@@ -26,38 +26,6 @@ def signin(page):
     page.get_by_role("button", name="Upload memo", exact=True).wait_for()
 
 
-def setup_review(context):
-    app = Path("docs/phase7-5-review")
-    original = (app / "index.html").read_text(encoding="utf-8")
-    source = re.sub(r"import \{createClient\} from '[^']+supabase-js[^']*';",
-                    "const {createClient}=window.supabase;", original, count=1)
-    source = source.replace('<script type="module">', '<script src="./supabase-isolated.js"></script>\n<script type="module">', 1)
-    connection = os.environ["MEMO_PHASE1010_LOCAL_URL"]
-    if connection != "http://127.0.0.1:54321":
-        raise ValueError("Browser review requires the isolated application")
-    source = re.sub(r"const sb=createClient\('[^']+','[^']+',", lambda _: (
-        f"const sb=createClient({json.dumps(connection)},{json.dumps(os.environ['MEMO_PHASE1010_LOCAL_PUBLIC'])},"
-    ), source, count=1)
-    if ".supabase.co" in source:
-        raise ValueError("Review still contains a production connection")
-
-    def serve_review(route):
-        name = urlparse(route.request.url).path.strip("/").split("/")[-1]
-        if name in ("phase7-5-review", "index.html"):
-            route.fulfill(body=source, content_type="text/html; charset=utf-8")
-        elif name == "supabase-isolated.js":
-            route.fulfill(path="web/node_modules/@supabase/supabase-js/dist/umd/supabase.js", content_type="text/javascript")
-        elif name == "immutable-source-state.js":
-            route.fulfill(path=app / name, content_type="text/javascript")
-        else:
-            route.abort()
-
-    context.route(REVIEW + "**", serve_review)
-    context.route(ROOT + "pbhs-design-tokens.css", lambda route: route.fulfill(
-        path="docs/pbhs-design-tokens.css", content_type="text/css"
-    ))
-
-
 def upload(page):
     job = os.environ["MEMO_PHASE1010_JOB"]
     page.add_init_script(script="""(() => {
@@ -197,10 +165,14 @@ if __name__ == "__main__":
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel="chrome")
             context = browser.new_context(viewport={"width": 1360, "height": 920}, accept_downloads=True)
-            setup_review(context)
             page = context.new_page()
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            page.on("requestfailed", lambda request: errors.append(
+                f"{request.failure} {urlparse(request.url).netloc}{urlparse(request.url).path}"
+            ))
             page.on("response", lambda response: errors.append(f"{response.status} {urlparse(response.url).path}")
                     if not response.ok and response.status >= 400 else None)
             try:

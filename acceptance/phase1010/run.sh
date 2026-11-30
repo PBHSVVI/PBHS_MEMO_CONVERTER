@@ -98,7 +98,7 @@ command -v google-chrome > /dev/null
 stage=browser-authentication
 node acceptance/phase1010/upload.mjs --browser-setup
 VITE_SUPABASE_URL="$MEMO_PHASE1010_LOCAL_URL" VITE_SUPABASE_PUBLISHABLE_KEY="$MEMO_PHASE1010_LOCAL_PUBLIC" \
-  npm run dev --prefix web -- --host 127.0.0.1 --port 5173 --strictPort > "$work/browser-server.log" 2>&1 &
+  node acceptance/phase1010/server.mjs > "$work/browser-server.log" 2>&1 &
 echo "$!" > "$work/browser-server.pid"
 for attempt in $(seq 1 30); do
   curl --max-time 2 --fail --silent -o /dev/null http://127.0.0.1:5173/PBHS_MEMO_CONVERTER/teacher-app/ && break
