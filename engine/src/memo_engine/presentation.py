@@ -131,7 +131,11 @@ def _assemble_working(branch: dict) -> None:
             "duplicate_visual_evidence_ids", []
         )
     }
+    figure_ids = {(block.get("figure") or {}).get("asset_id") for block in blocks if block.get("type") == "figure"}
     for block in blocks:
+        duplicate_figure = block.get("display_duplicate_of_figure")
+        if duplicate_figure and duplicate_figure in figure_ids:
+            continue
         _wrap_as_prose(block)
         evidence = set(block.get("visual_evidence_ids") or [])
         if block.get("type") == "prose" and evidence and evidence <= duplicates:

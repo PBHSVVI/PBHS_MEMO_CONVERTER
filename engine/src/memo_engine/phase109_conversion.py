@@ -228,6 +228,21 @@ def _shared_figures(reviews, visual):
         }
 
 
+def _tag_figure_duplicates(memo, reviewed):
+    for qid, displayed_values in reviewed.items():
+        item = _items(memo)[qid]
+        if item["marks"]["status"] != "match":
+            raise ValueError("Figure duplication must be checked against an admitted item")
+        for route in item["alternatives"]:
+            (figure,) = [block["figure"] for block in route["blocks"] if block["type"] == "figure"]
+            numeric_working = [block for block in route["blocks"] if block["type"] == "math"]
+            if (str(figure["owner_question_id"]) != qid or
+                    [block["math"]["canonical_latex"] for block in numeric_working] != displayed_values):
+                raise ValueError("The reviewed figure does not duplicate the specified working")
+            for block in numeric_working:
+                block["display_duplicate_of_figure"] = figure["asset_id"]
+
+
 def run(db, trial, job, source, ingestion, normalized, structure, visual, crops, progress, *, mode):
     reference_prefix = f"{trial.owner_id}/phase106-comparisons/{BASELINE}"
     baseline = db.download_json(BUCKET, f"{reference_prefix}/verification.json")
@@ -375,6 +390,7 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
         reference, candidate, validation, tasks, trusted, rows, decisions,
         _shared_figures(review.get("context_figures", {}), visual),
     )
+    _tag_figure_duplicates(memo, review.get("duplicate_figure_values", {}))
     remaining = {qid: rows.get(qid, {}).get("issues") or ["decision_pending" if qid in decisions else "not_yet_recovered"] for qid in pending}
     report = {"verified_item_count": len(accepted), "verified_marks": memo["totals"]["computed"],
               "verified_subtotals": totals, "admitted": [qid for qid in tasks if qid in accepted],

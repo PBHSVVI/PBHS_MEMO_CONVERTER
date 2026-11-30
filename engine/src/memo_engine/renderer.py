@@ -783,7 +783,9 @@ def _descriptor(mark: dict[str, Any]) -> str:
         numeric = re.fullmatch(r"(?i)(?:correct\s+)?(?:answer|result)\s*[:=]?\s+([\d.,]+%?)\.?(?:\s*\(CA\))?", value)
         if numeric:
             value = f"Correct follow-through (model result {numeric[1].rstrip('.')})"
-        if "(CA)" not in value.upper():
+        if re.search(r"(?i)\(CA\s+from\b", value):
+            value = re.sub(r"(?i)\s*\(valid follow-through\)(?=\s*\(CA\s+from\b)", "", value)
+        elif "(CA)" not in value.upper():
             value = (value or "Answer") + " (CA)"
     return value or mark_type.replace("_", " ")
 
