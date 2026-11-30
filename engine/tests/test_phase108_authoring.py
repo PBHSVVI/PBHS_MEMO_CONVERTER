@@ -38,7 +38,7 @@ def test_independent_moderator_gets_draft_before_technical_validation():
     def moderate(value):
         assert value == authored
         called.append("moderation")
-        return review(corrected)
+        return {**review(corrected), "conditions_preserved": False}
 
     def verify(value):
         assert value["routes"][0]["lines"][0]["latex"] == r"x=2 \text{or} x=3"
@@ -48,6 +48,20 @@ def test_independent_moderator_gets_draft_before_technical_validation():
     result = evaluate(authored, moderate, verify, PACKET)
     assert called == ["moderation", "verification"]
     assert result["issues"] == [] and result["guideline"]
+
+
+def test_latex_only_and_local_follow_through_compile_without_a_self_dependency():
+    draft = guideline()
+    line = draft["routes"][0]["lines"][0]
+    line["text"] = ""
+    line["awards"][0]["from_questions"] = ["8.3"]
+    line["awards"][1]["from_questions"] = ["8.3", "8.2", "8.2"]
+    compiled, issues = compile_guideline(draft, PACKET)
+    assert issues == []
+    compiled_line = compiled["routes"][0]["lines"][0]
+    assert compiled_line["text"] == compiled_line["latex"]
+    assert compiled_line["awards"][0]["from_questions"] == []
+    assert compiled_line["awards"][1]["from_questions"] == ["8.2"]
 
 
 def test_one_source_line_supports_distinct_awards_and_two_external_ca_dependencies():

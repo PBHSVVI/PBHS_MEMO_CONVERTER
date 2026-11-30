@@ -84,6 +84,7 @@ def display_latex(value):
     value = value.strip().removeprefix(r"\(").removesuffix(r"\)").strip("$").strip()
     value = re.sub(r"\\(?:dfrac|tfrac)\b", lambda _: r"\frac", value)
     value = re.sub(r"\\longrightarrow\b", lambda _: r"\to", value)
+    value = re.sub(r"\\ne\b", lambda _: r"\neq", value)
     value = re.sub(r"\\(?:displaystyle|textstyle|quad|qquad)\b", " ", value)
     value = re.sub(r"\\[,;:!]", " ", value)
     value = re.sub(r"\\(?:Bigg|bigg|Big|big)(?:l|r)?(?=[()\[\]\\])", "", value)
@@ -107,19 +108,25 @@ def compile_guideline(draft, packet):
         awards = set()
         count = 0
         for line in route["lines"]:
-            if not line["text"].strip():
-                issues.add("empty_working")
             latex = display_latex(line["latex"])
+            if not line["text"].strip() and not latex:
+                issues.add("empty_working")
             if line["latex"] and not latex:
                 issues.add("unsupported_mathematical_notation")
             if latex and check_expression(latex)[0]["status"] == CHECKED_FAIL:
                 issues.add("mathematical_contradiction")
+            line_awards = []
             for award in line["awards"]:
                 key = award["code"], _notation_key(award["criterion"])
                 if not key[1] or key in awards:
                     issues.add("empty_or_duplicate_award")
                 awards.add(key)
-                if set(award["from_questions"]) - context:
+                # The author can name this item when describing a local
+                # follow-through. Only CA links to earlier items are external.
+                dependencies = list(dict.fromkeys(
+                    q for q in award["from_questions"] if q != packet["question"]
+                )) if award["code"] == "CA" else []
+                if set(dependencies) - context:
                     issues.add("ca_question_outside_source_context")
                 if award["code"] == "CA" and not award["condition"].strip():
                     issues.add("missing_ca_basis")
@@ -128,7 +135,8 @@ def compile_guideline(draft, packet):
                 ):
                     issues.add("source_only_code_without_explicit_note")
                 count += 1
-            working.append({**line, "latex": latex})
+                line_awards.append({**award, "from_questions": dependencies})
+            working.append({**line, "text": line["text"].strip() or latex or "", "latex": latex, "awards": line_awards})
         if not working or count != packet["allocation"]:
             issues.add("route_marks_differ_from_print")
         routes.append({**route, "lines": working})
@@ -143,8 +151,6 @@ def evaluate(draft, moderate, verify, packet):
     result = {"primary": draft, "moderation": review, "verification": None, "guideline": None}
     if review["decision"] not in {"approved", "corrected"}:
         return {**result, "issues": [review["decision"]]}
-    if not all(review[name] for name in CHECKS):
-        return {**result, "issues": ["moderation_checks_incomplete"]}
     if (review["decision"] == "corrected") != (review["revision"] is not None):
         return {**result, "issues": ["moderation_revision_missing_or_unexpected"]}
     proposed = review["revision"] or draft
@@ -158,9 +164,14 @@ def evaluate(draft, moderate, verify, packet):
                                          for line in route["lines"]] for route in d["routes"]])
         if not primary or content(primary) != content(guideline):
             verdict = verify(guideline)
+            if verdict is None:
+                return {**result, "issues": ["moderated_revision_waiting_for_independent_verification"]}
             result["verification"] = verdict
             if verdict["decision"] != "approved" or not all(verdict[name] for name in CHECKS):
                 return {**result, "issues": ["independent_revision_not_verified"]}
+            return {**result, "issues": [], "guideline": guideline}
+    if not all(review[name] for name in CHECKS):
+        return {**result, "issues": ["moderation_checks_incomplete"]}
     return {**result, "issues": [], "guideline": guideline}
 
 

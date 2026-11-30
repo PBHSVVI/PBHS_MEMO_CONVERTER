@@ -39,9 +39,9 @@ def _items(memo):
     return {str(item["number"]): item for q in memo["questions"] for item in descend(q["items"])}
 
 
-def _tasks(structure, normalized, visual, crops, job, source_hash, reference):
-    examples = json.loads(base64.b64decode(os.environ["MEMO_PHASE108_GOLD_EXAMPLES"], validate=True))
-    if len(examples) < 3 or len(packed(examples).encode()) > 12_000:
+def _tasks(structure, normalized, visual, crops, job, source_hash, reference, *, rechecking=False):
+    examples = [] if rechecking else json.loads(base64.b64decode(os.environ["MEMO_PHASE108_GOLD_EXAMPLES"], validate=True))
+    if not rechecking and (len(examples) < 3 or len(packed(examples).encode()) > 12_000):
         raise ValueError("Approved private GOLD examples are missing or exceed the qualified envelope")
     prior_items = _items(reference)
     tasks = {}
@@ -79,7 +79,7 @@ def _tasks(structure, normalized, visual, crops, job, source_hash, reference):
     return tasks
 
 
-def run(db, trial, job, source, ingestion, normalized, structure, visual, crops, progress, *, paid):
+def run(db, trial, job, source, ingestion, normalized, structure, visual, crops, progress, *, paid, saved_run=None):
     prior = f"{trial.owner_id}/phase106-comparisons/{BASELINE}"
     baseline = db.download_json(BUCKET, f"{prior}/verification.json")
     reference = db.download_json(BUCKET, f"{prior}/canonical.json")
@@ -89,7 +89,8 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
             or reference["totals"]["computed"] != 39 or len(verified) != 18 or verified & REPRESENTATIVES != {CONTROL}
             or history["history_digest"] != "66650d10e5733995c18cfbcf1c4b579ab12a3a2675e591e3d175388531452743"):
         raise ValueError("Saved mathematical or financial baseline differs from the approved trial")
-    tasks = _tasks(structure, normalized, visual, crops, job["id"], trial.source_sha256, reference)
+    tasks = _tasks(structure, normalized, visual, crops, job["id"], trial.source_sha256, reference,
+                   rechecking=saved_run is not None)
     scope = {tasks[qid][5]: tasks[qid][-1] for qid in ORDER}
     amount = sum(sum(limits.values()) for limits in scope.values())
     plan = {
@@ -98,20 +99,29 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
                             "limits": tasks[qid][-1]} for qid in ORDER},
         "active": trial.not_before <= datetime.now(UTC) <= trial.expires_at,
     }
-    if not plan["active"] or not 0 < amount <= MAXIMUM_COMMITMENT or len(scope) != 5:
-        raise ValueError("The authoring request envelope is outside the approved trial")
-    progress("phase108_plan", plan)
-    if not paid:
-        return {**plan, "new_inference_calls": 0}
+    rpc = None
+    holds = {}
+    if saved_run is None:
+        if not plan["active"] or not 0 < amount <= MAXIMUM_COMMITMENT:
+            raise ValueError("The authoring request envelope is outside the approved trial")
+        progress("phase108_plan", plan)
+        if not paid:
+            return {**plan, "new_inference_calls": 0}
+        trial.require_source(db, job, trial.source_sha256, now=datetime.now(UTC))
+        rpc = Phase107CreditRPC(db, os.environ["MEMO_PHASE107_WORKER_TOKEN"])
+        balance = rpc.balance()
+        if (balance["history_digest"] != history["history_digest"] or balance["phase107_commitment_nusd"] != PRIOR_COMMITMENT
+                or balance["uncertain_nusd"] or balance["outstanding_nusd"]
+                or amount > min(balance["phase107_remaining_nusd"], balance["pilot_remaining_nusd"])):
+            raise ValueError("The approved rolling balance has changed")
+    else:
+        if paid or not re.fullmatch(r"\d{1,20}", saved_run):
+            raise ValueError("The private recheck requires a saved, inference-free run")
+        holds = json.loads(os.environ["MEMO_PHASE108_SOURCE_REVIEW_HOLDS"])
+        if not set(holds) <= REPRESENTATIVES or set(holds.values()) - {"source_transcription_discrepancy_in_notes"}:
+            raise ValueError("Saved source review holds are outside the representative scope")
     if os.environ["GITHUB_RUN_ATTEMPT"] != "1" or not re.fullmatch(r"\d+", os.environ["GITHUB_RUN_ID"]):
         raise ValueError("Only the original approved workflow can execute the experiment")
-    trial.require_source(db, job, trial.source_sha256, now=datetime.now(UTC))
-    rpc = Phase107CreditRPC(db, os.environ["MEMO_PHASE107_WORKER_TOKEN"])
-    balance = rpc.balance()
-    if (balance["history_digest"] != history["history_digest"] or balance["phase107_commitment_nusd"] != PRIOR_COMMITMENT
-            or balance["uncertain_nusd"] or balance["outstanding_nusd"]
-            or amount > min(balance["phase107_remaining_nusd"], balance["pilot_remaining_nusd"])):
-        raise ValueError("The approved rolling balance has changed")
 
     output = f"{trial.owner_id}/phase108-comparisons/{os.environ['GITHUB_RUN_ID']}"
     projections = {}
@@ -139,7 +149,17 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
             progress("phase108_usage", {"question": qid, "stage": stage, "usage": receipt["usage"]})
             return value
 
-        if interrupted:
+        if saved_run is not None:
+            saved_prefix = f"{trial.owner_id}/phase108-comparisons/{saved_run}/{key}"
+            original = db.download_json(BUCKET, f"{saved_prefix}-primary.json")
+            moderated = db.download_json(BUCKET, f"{saved_prefix}-moderation.json")
+            if original["question"] != qid or moderated["question"] != qid:
+                raise ValueError("Saved response question identity differs")
+            result = evaluate(original["response"], lambda _: moderated["response"], lambda _: None, packet)
+            if qid in holds:
+                result["guideline"] = None
+                result["issues"].append(holds[qid])
+        elif interrupted:
             result = {"primary": None, "moderation": None, "verification": None, "guideline": None,
                       "issues": ["not_called_after_provider_failure"]}
         else:
@@ -174,7 +194,9 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     for qid in projections:
         item = items.get(qid, {})
         if (item.get("marks", {}).get("computed") != rows[qid]["printed_marks"] or item["marks"]["status"] != "match"
-                or any(a["marks_computed"] != rows[qid]["printed_marks"] for a in item.get("alternatives", []))):
+                or any(a["marks_computed"] != rows[qid]["printed_marks"] for a in item.get("alternatives", []))
+                or any(issue["level"] == "red" and issue.get("affected_id") in {qid, item.get("item_id")}
+                       for issue in validation["issues"])):
             rows[qid]["guideline"] = None
             rows[qid]["issues"].append("canonical_mark_allocation_did_not_match")
     admitted = {qid for qid, result in rows.items() if result["guideline"]}
@@ -188,10 +210,11 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     files = {f"source/Q{qid}.png": data for qid, data in source_images.items()}
     files["mathematical-comparison.json"] = packed(rows)
     report = {"outcomes": summary, "cumulative": totals, "regression_control_passed": CONTROL in admitted,
-              "transactional_credit": rpc.balance(), "live_job_unchanged": db.get_job(job["id"]) == job and not _count_corrections(db, job["id"])}
+              "transactional_credit": rpc.balance() if rpc else None, "saved_recheck_of": saved_run,
+              "live_job_unchanged": db.get_job(job["id"]) == job and not _count_corrections(db, job["id"])}
     progress("phase108_mathematical_result", report)
     try:
-        rendered, render_summary = comparison(rows, source_images)
+        rendered, render_summary = comparison(rows, source_images, rechecked=saved_run is not None)
         files.update(rendered)
         report["render"] = render_summary
     except Exception as error:

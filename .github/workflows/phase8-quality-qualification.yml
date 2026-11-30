@@ -36,7 +36,7 @@ on:
       phase107_mode:
         description: Isolated Phase 10.7 HTTPS ledger verification or approved single experiment
         type: choice
-        options: ['off', 'connection', 'representative', 'evidence', 'authoring_plan', 'authoring']
+        options: ['off', 'connection', 'representative', 'evidence', 'authoring_plan', 'authoring', 'authoring_recheck']
         default: 'off'
 
 permissions:
@@ -110,12 +110,23 @@ jobs:
           PHASE103_MODE: authoring_plan
         run: python -m engine.src.memo_engine.phase103_replay
       - name: Install the existing GOLD output tools
-        if: inputs.phase107_mode == 'authoring'
+        if: inputs.phase107_mode == 'authoring' || inputs.phase107_mode == 'authoring_recheck'
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 update -qq
           sudo apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=2 install -y -qq --no-install-recommends \
             pandoc libreoffice-writer libreoffice-math poppler-utils fonts-dejavu-core fonts-liberation2 fonts-stix
+      - name: Recheck saved mathematical responses without inference
+        if: inputs.phase107_mode == 'authoring_recheck'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MEMO_LUNA_TRIAL_AUTHORIZATION: ${{ secrets.MEMO_LUNA_TRIAL_AUTHORIZATION }}
+          MEMO_PHASE108_EXPORT_PUBLIC_KEY: ${{ vars.MEMO_PHASE108_EXPORT_PUBLIC_KEY }}
+          MEMO_PHASE108_SOURCE_REVIEW_HOLDS: ${{ secrets.MEMO_PHASE108_SOURCE_REVIEW_HOLDS }}
+          PHASE103_SOURCE_RUN: ${{ inputs.phase103_source_run }}
+          PHASE103_MODE: authoring_recheck
+        run: python -m engine.src.memo_engine.phase103_replay
       - name: Run the five-item Luna experiment once
         if: inputs.phase107_mode == 'representative' || inputs.phase107_mode == 'authoring'
         env:

@@ -13,7 +13,7 @@ from docx.shared import Inches, Pt
 from PIL import Image
 
 from engine.src.memo_engine.renderer import (
-    RenderingError, _append_omml, _format_paragraph, _math_display_parts, _pandoc_math_bank,
+    RenderingError, _append_omml, _append_page_field, _format_paragraph, _math_display_parts, _pandoc_math_bank,
     _set_doc_defaults, _set_table_fixed, convert_docx_to_pdf, pdf_page_count,
 )
 from engine.src.memo_engine.simple_guideline import display_latex
@@ -56,6 +56,8 @@ def _write_guideline(document, draft, bank):
                         paragraph.add_run(value)
             else:
                 paragraph.add_run(line["text"])
+                if line["latex"]:
+                    paragraph.add_run(f"\n{line['latex']}")
             for index, award in enumerate(line["awards"]):
                 p = cells[1].paragraphs[0] if not index else cells[1].add_paragraph()
                 p.add_run(f"1{award['code']} ").bold = True
@@ -66,12 +68,13 @@ def _write_guideline(document, draft, bank):
         document.add_paragraph(note)
 
 
-def comparison(rows, crops):
+def comparison(rows, crops, *, rechecked=False):
     drafts = [draft for row in rows.values() for draft in (
         row["primary"], (row["moderation"] or {}).get("revision"), row["guideline"],
     ) if draft]
     blocks = [block for draft in drafts for route in draft["routes"] for line in route["lines"] if (block := _math(line))]
-    unrenderable = 0
+    unrenderable = sum(bool(line["latex"]) and not _math(line) for draft in drafts
+                       for route in draft["routes"] for line in route["lines"])
     try:
         bank = _bank(blocks)
     except RenderingError as error:
@@ -94,18 +97,20 @@ def comparison(rows, crops):
     document.styles["Normal"].font.size = Pt(10)
     document.core_properties.title = "PBHS Mathematics | Phase 10.8 Qualification Draft"
     header = section.header.paragraphs[0]
-    header.add_run("PBHS MATHEMATICS   |   PRIVATE QUALIFICATION DRAFT").bold = True
+    heading = "PBHS MATHEMATICS   |   PRIVATE QUALIFICATION DRAFT"
+    header.add_run(heading + ("   |   SAVED-RESPONSE RECHECK" if rechecked else "")).bold = True
     _format_paragraph(header, after=4)
-    for index, (qid, row) in enumerate(rows.items()):
-        if index:
-            document.add_page_break()
-        document.add_heading(f"Question {qid}", level=1)
-        document.add_paragraph(f"Original source crop · {row['printed_marks']} printed marks")
+    _append_page_field(section.footer.paragraphs[0])
+    for qid, row in rows.items():
+        question_heading = document.add_heading(f"Question {qid}", level=1)
+        question_heading.paragraph_format.page_break_before = True
+        caption = document.add_paragraph(f"Original source crop · {row['printed_marks']} printed marks")
+        caption.paragraph_format.keep_with_next = True
         if qid in crops:
             data = crops[qid]
             with Image.open(io.BytesIO(data)) as raster:
                 w, h = raster.size
-            document.add_picture(io.BytesIO(data), width=Inches(min(6.78, 3.6*w/h)))
+            document.add_picture(io.BytesIO(data), width=Inches(min(6.78, 2.9*w/h)))
         document.add_heading("Luna’s proposed memorandum", level=2)
         _write_guideline(document, row["primary"], bank)
         document.add_heading("Independent moderation", level=2)
@@ -128,7 +133,16 @@ def comparison(rows, crops):
                 document.add_paragraph("The final guideline is the revised memorandum above.")
         else:
             document.add_paragraph("No new marking guideline admitted.")
-            document.add_paragraph("; ".join(x.replace("_", " ") for x in row["issues"]))
+            labels = {
+                "moderated_revision_waiting_for_independent_verification": (
+                    "The moderator revised the working. The revised marking conditions still need independent verification."
+                ),
+                "source_transcription_discrepancy_in_notes": (
+                    "The calculation and CA awards agree with the source. The note describing the handwritten value remains disputed."
+                ),
+            }
+            for issue in row["issues"]:
+                document.add_paragraph(labels.get(issue, issue.replace("_", " ").capitalize() + "."))
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp, "Phase-10.8-Qualification-Draft.docx")
         document.save(path)

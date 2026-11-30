@@ -331,12 +331,13 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
             db, trial, job, comparison_run, visual, crop_bytes,
         )
     structure = fuse_visual_evidence(structure, visual)
-    if quality_mode in {"authoring_plan", "authoring"}:
+    if quality_mode in {"authoring_plan", "authoring", "authoring_recheck"}:
         from .phase108_experiment import run
 
         progress("phase108_authoring")
         return run(db, trial, job, source, ingestion, normalized, structure, visual, crop_bytes, progress,
-                   paid=quality_mode == "authoring")
+                   paid=quality_mode == "authoring",
+                   saved_run=os.environ["PHASE103_SOURCE_RUN"] if quality_mode == "authoring_recheck" else None)
     if quality_mode in {"primary_plan", "primary_representative"}:
         from .phase107_experiment import run
 
@@ -625,7 +626,7 @@ def main() -> int:
         if mode == "checkpoint_audit":
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
-        elif mode in {"primary_plan", "primary_representative", "authoring_plan", "authoring"}:
+        elif mode in {"primary_plan", "primary_representative", "authoring_plan", "authoring", "authoring_recheck"}:
             report = replay(db, trial, progress, quality_mode=mode)
         elif mode in {"admission_replay", "quality_plan", "quality_recovery", "quality_cached", "quality_audit",
                       "quality_followup_plan", "quality_followup", "quality_followup_cached"}:
