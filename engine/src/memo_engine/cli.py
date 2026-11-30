@@ -30,6 +30,7 @@ from .guideline_verification import require_complete_admission_cache, verify_gui
 from .structure import extract_structure
 from .visual_evidence import (
     VisualProviderDeferred,
+    bind_scanned_pdf_evidence,
     extract_visual_evidence,
     fuse_visual_evidence,
     visual_cache_is_complete,
@@ -446,6 +447,15 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 )
             db.upload_json(BUCKET, visual_path, visual)
 
+        if normalized.get("content", {}).get("document_map"):
+            visual, focused_artifacts = bind_scanned_pdf_evidence(source_bytes, normalized, visual)
+            for artifact in focused_artifacts:
+                db.upload_object(
+                    BUCKET, f"{job['user_id']}/{job['id']}/{artifact['path']}",
+                    artifact["data"], content_type=artifact["content_type"],
+                )
+            db.upload_json(BUCKET, visual_path, visual)
+
         visual_summary = visual.get("summary", {})
         if visual_summary.get("infrastructure_deferred"):
             provider_state = visual.get("provider_state") or {}
@@ -498,6 +508,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
                 "new_success_count": visual_summary.get("new_success_count", 0),
                 "new_failure_count": visual_summary.get("new_failure_count", 0),
                 "unprocessed_count": visual_summary.get("unprocessed_count", 0),
+                "page_budget_fallback_count": visual_summary.get("page_budget_fallback_count", 0),
             },
         )
 

@@ -23,6 +23,23 @@ def question_source(question: dict, structure: dict, normalized: dict) -> str:
     if not isinstance(index, int) or not 0 <= index < len(blocks):
         return str(question.get("source_preview") or "")
     text = blocks[index]["source"]
+    layout = blocks[index].get("layout")
+    if layout:
+        ancestor_id = str(layout["question_id"])
+        ancestors = {}
+        previous_heading = None
+        for block in blocks[:index]:
+            earlier = block.get("layout") or {}
+            identifier = earlier.get("question_id")
+            if earlier.get("role") == "heading" or (
+                earlier.get("role") == "continuation" and identifier != previous_heading
+            ):
+                ancestors.clear()
+            if earlier.get("role") in {"heading", "continuation"}:
+                previous_heading = identifier
+            if identifier and earlier.get("role") == "context" and ancestor_id.startswith(identifier + "."):
+                ancestors[identifier] = earlier["text"]
+        return "\n".join([*ancestors.values(), text])
     start = int(question.get("source_character_offset") or 0)
     ends = [int(q["source_character_offset"]) for q in structure["questions"]
             if q.get("source_block_index") == index and int(q.get("source_character_offset") or 0) > start]
@@ -93,16 +110,17 @@ def interpret_marking(structure: dict, normalized: dict, visual: dict, *,
             continue
         text=question_source(q,result,normalized)
         totals=re.findall(r"\((\d{1,2})\)\s*$",text,re.M)
-        if q.get("printed_marks") is None and len(totals)==1:
+        if not q.get("source_region_asset") and q.get("printed_marks") is None and len(totals)==1:
             q["printed_marks"]=int(totals[0])
             q["printed_marks_source"]={"file_id":"source_1","page":page,"source_block_index":q.get("source_block_index"),
                                        "source_character_offset":q.get("source_character_offset"),"quote":"("+totals[0]+")"}
         observations=[e for e in visual.get("evidence",[]) if e.get("effective") is True
-                      and e.get("page")==page and str(e.get("owned_question_ref") or e.get("question_ref"))==qid]
+                      and e.get("page")==page and str(e.get("owned_question_ref") or e.get("question_ref"))==qid
+                      and (not q.get("source_region_asset") or e.get("rendered_asset_ref")==q["source_region_asset"])]
         if not observations:
             continue
         by_id={e["evidence_id"]:e for e in observations}
-        occurrence=f"{qid}@{page}:{q.get('source_character_offset',0)}"
+        occurrence=q.get("source_region_asset") or f"{qid}@{page}:{q.get('source_character_offset',0)}"
         packet={"question_id":qid,"source_page":page,"source_text":text[:6000],"printed_total":q.get("printed_marks"),
                 "observations":[{k:e.get(k) for k in ["evidence_id","kind","transcription","normalized_math","confidence","rendered_asset_ref"]} for e in observations]}
         digest=_id([VERSION,packet])

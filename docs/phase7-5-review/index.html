@@ -836,6 +836,7 @@ function restoreDraft(ex){
 
 function flattenNormalized(normalized){
  const content=normalized?.content||{},units=content.units;
+ if(Array.isArray(content.document_map?.blocks))return content.document_map.blocks.map((block,index)=>({index,cells:[String(block.text||'')],combined:String(block.text||'')}));
  if(!Array.isArray(units))return (content.pages||[]).map((p,i)=>({index:i,cells:[String(p.effective_text||p.text||'')],combined:String(p.effective_text||p.text||'')}));
  const blocks=[];let idx=0;
  for(const unit of units){
@@ -847,7 +848,7 @@ function flattenNormalized(normalized){
 async function ensureNormalized(){if(normalizedCache)return normalizedCache;normalizedCache=await jsonFile(`${user.id}/${jobId}/internal/normalized.json`);return normalizedCache}
 async function ensureStructure(){if(structureCache)return structureCache;structureCache=await jsonFile(`${user.id}/${jobId}/internal/structure.json`);return structureCache}
 async function ensureVisualEvidence(){if(visualEvidenceCache)return visualEvidenceCache;visualEvidenceCache=await jsonFile(`${user.id}/${jobId}/internal/visual/evidence.json`);return visualEvidenceCache}
-function questionOccurrenceLabel(question,index,total){const page=question?.source_page??question?.page_number??question?.page,heading=question?.source_heading_major??majorQuestionId(question?.question_id),where=page!=null?`page ${page}`:'source location unavailable';return `${question?.question_id||'Question'} — Question ${heading||'?'} — ${where}`}
+function questionOccurrenceLabel(question,index,total){const page=question?.source_page??question?.page_number??question?.page,logical=question?.source_logical_page,heading=question?.source_heading_major??majorQuestionId(question?.question_id),where=page==null?'source location unavailable':logical&&logical!==page?`printed page ${logical} (PDF page ${page})`:`page ${page}`;return `${question?.question_id||'Question'} — Question ${heading||'?'} — ${where}`}
 function stagedPatchForQuestion(question){return currentProjection?.find(row=>row.question===question)?.content||effectiveCorrectionForQuestion(question)}
 async function renderManualQuestionNavigator(){
  const structure=await ensureStructure(),questions=structure?.questions||[],select=$('#manualQuestionSelect');
@@ -1085,8 +1086,11 @@ function relatedQuestionGroups(target,structure){
 function visualEvidenceCandidates(ex,structure){
  const candidates=[];let order=0;
  const add=(item,associationRank)=>{const asset=String(item?.rendered_asset_ref||'');if(!validVisualAsset(asset))return;const page=Number(item?.page??item?.source_page??item?.source_ref?.page),readings=visualDistinctValues([...(Array.isArray(item?.transcriptions)?item.transcriptions:[]),item?.transcription,item?.raw_transcription]),regionRank=asset.includes('/regions/')?0:asset.includes('/pages/')?2:1;candidates.push({asset,page:Number.isInteger(page)&&page>0?page:null,readings,rank:associationRank+regionRank,order:order++})};
- for(const item of Array.isArray(ex?.suggestions)?ex.suggestions:[])add(item,0);
- const groups=relatedQuestionGroups(reviewQuestionId(ex),structure);groups.forEach((questions,groupIndex)=>questions.forEach(question=>{for(const item of Array.isArray(question?.visual_evidence)?question.visual_evidence:[])add(item,10+groupIndex*10);for(const item of Array.isArray(question?.visual_solution_segments)?question.visual_solution_segments:[])add(item,10+groupIndex*10+1)}));
+ for(const item of Array.isArray(ex?.suggestions)?ex.suggestions:[]){
+  add(item,0);
+  for(const occurrence of item?.occurrences||[])add({rendered_asset_ref:occurrence.source_region_asset,source_page:occurrence.source_page},0);
+ }
+ const groups=relatedQuestionGroups(reviewQuestionId(ex),structure);groups.forEach((questions,groupIndex)=>questions.forEach(question=>{add({rendered_asset_ref:question.source_region_asset,source_page:question.source_page},9+groupIndex*10);for(const item of Array.isArray(question?.visual_evidence)?question.visual_evidence:[])add(item,10+groupIndex*10);for(const item of Array.isArray(question?.visual_solution_segments)?question.visual_solution_segments:[])add(item,10+groupIndex*10+1)}));
  candidates.sort((a,b)=>a.rank-b.rank||a.order-b.order);const byAsset=new Map();for(const item of candidates){const existing=byAsset.get(item.asset);if(existing){existing.readings=visualDistinctValues([...existing.readings,...item.readings]);if(existing.page===null&&item.page!==null)existing.page=item.page}else byAsset.set(item.asset,{...item})}return [...byAsset.values()]
 }
 function visualQuestionContext(question){const evidence=Array.isArray(question?.visual_evidence)?question.visual_evidence:[],segments=Array.isArray(question?.visual_solution_segments)?question.visual_solution_segments:[],previews=distinctValues([...segments.map(item=>item?.text),...evidence.map(item=>item?.transcription??item?.normalized_math)]).slice(0,3);return {evidence_count:evidence.length,solution_count:segments.length,previews}}
@@ -1123,7 +1127,7 @@ async function renderVisualEvidenceCrop(ex,focus,occurrence=null){
  const suggestions=[...(ex.suggestions||[]),...currentActive.filter(row=>row.id!==ex.id&&companionIds.has(row.id)
   &&matchingReviewOccurrence(row,ex)).flatMap(row=>row.suggestions||[])];
  let candidates=visualEvidenceCandidates({...ex,suggestions},projectedSourceStructure(structure));
- const association=visualAssociationModel(ex,structure),occurrencePage=Number(occurrence?.source_page);if(Number.isInteger(occurrencePage)&&occurrencePage>0)candidates=candidates.filter(candidate=>candidate.page===occurrencePage);if(!candidates.length)return false;let index=0;
+ const association=visualAssociationModel(ex,structure),occurrencePage=Number(occurrence?.source_page),showBoth=ex?.category==='duplicate_question_identifier'&&suggestions.some(item=>item?.occurrences?.filter(row=>validVisualAsset(row.source_region_asset)).length>=2);if(!showBoth&&Number.isInteger(occurrencePage)&&occurrencePage>0)candidates=candidates.filter(candidate=>candidate.page===occurrencePage);if(!candidates.length)return false;let index=0;
  const show=async next=>{index=(next+candidates.length)%candidates.length;const candidate=candidates[index],path=`${user.id}/${jobId}/${candidate.asset}`,result=await sb.storage.from('memo-files').download(path);if(result.error)throw result.error;focus.innerHTML='';const url=URL.createObjectURL(result.data),label=document.createElement('div'),image=document.createElement('img');label.className='visualCropLabel';label.textContent=association?`${association.current_question?`Current Question ${association.current_question} · `:''}Source label ${association.source_label||'unlabelled'} · ${association.current_major?`Question ${association.current_major} · `:''}page ${association.page}`:ex?.decision_group?.kind==='numbering'?`Page ${ex.decision_group.page} · Question ${ex.decision_group.heading}`:`${reviewSourceLabel(ex,candidate.page)}`;image.className='visualCrop';image.src=url;image.alt='Focused handwritten or visual memo evidence';image.onload=()=>URL.revokeObjectURL(url);focus.append(label);if(candidate.readings.length){const reading=document.createElement('div');reading.className='visualReading';reading.textContent=`Model readings from this one source region: ${candidate.readings.join(' • ')}`;focus.append(reading)}focus.append(image);if(candidates.length>1){const pager=document.createElement('div'),previous=document.createElement('button'),position=document.createElement('span'),nextButton=document.createElement('button');pager.className='evidencePager';previous.className=nextButton.className='secondary';previous.textContent='Previous evidence';nextButton.textContent='Next evidence';position.textContent=`Evidence ${index+1} of ${candidates.length}`;previous.onclick=()=>show(index-1);nextButton.onclick=()=>show(index+1);pager.append(previous,position,nextButton);focus.append(pager)}};
  await show(0);return true;
 }

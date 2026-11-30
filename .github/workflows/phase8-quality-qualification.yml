@@ -39,13 +39,21 @@ jobs:
   openai:
     if: inputs.openai_check != 'off'
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: python -m pip install --disable-pip-version-check -r engine/requirements.txt
+      - name: Install local OCR for the isolated trial replay
+        if: github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && inputs.openai_check == 'trial_recovery'
+        run: |
+          if ! command -v tesseract >/dev/null 2>&1; then
+            sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq tesseract-ocr
+          fi
       - name: Verify OpenAI access or perform bounded synthetic qualification
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -58,8 +66,11 @@ jobs:
           SUPABASE_URL: ${{ (inputs.openai_check == 'synthetic' || startsWith(inputs.openai_check, 'trial_')) && secrets.SUPABASE_URL || '' }}
           SUPABASE_SECRET_KEY: ${{ (inputs.openai_check == 'synthetic' || startsWith(inputs.openai_check, 'trial_')) && secrets.SUPABASE_SECRET_KEY || '' }}
           OPENAI_CHECK_MODE: ${{ inputs.openai_check }}
+          PHASE103_REPLAY: ${{ github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && inputs.openai_check == 'trial_recovery' }}
         run: |
-          if [ "$OPENAI_CHECK_MODE" = synthetic ]; then
+          if [ "$PHASE103_REPLAY" = true ]; then
+            python -m engine.src.memo_engine.phase103_replay
+          elif [ "$OPENAI_CHECK_MODE" = synthetic ]; then
             python -m engine.src.memo_engine.phase85_qualification --synthetic
           elif [ "$OPENAI_CHECK_MODE" = trial_access ]; then
             python -m engine.src.memo_engine.phase85_qualification --trial-access
@@ -78,7 +89,7 @@ jobs:
       - name: Checkout current main
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref == 'refs/heads/codex/phase-10-3-evidence-replay' && github.sha || 'main' }}
 
       - name: Record checked-out commit
         run: git rev-parse HEAD

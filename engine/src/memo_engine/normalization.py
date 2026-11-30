@@ -437,7 +437,7 @@ def _tesseract_version() -> str:
     return first[0].strip() if first else "tesseract"
 
 
-def _ocr_image(image_bytes: bytes) -> str:
+def _ocr_image(image_bytes: bytes, *, layout_mode: int | None = None) -> str:
     exe = shutil.which("tesseract")
     if not exe:
         raise NormalizationError(
@@ -461,8 +461,11 @@ def _ocr_image(image_bytes: bytes) -> str:
         # the image; downstream ambiguity remains review rather than invention.
         pass
 
+    args = [exe, "stdin", "stdout", "-l", "eng", "--psm", str(layout_mode or 6)]
+    if layout_mode is not None:
+        args.append("tsv")
     result = subprocess.run(
-        [exe, "stdin", "stdout", "-l", "eng", "--psm", "6"],
+        args,
         input=image_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -478,6 +481,8 @@ def _ocr_image(image_bytes: bytes) -> str:
 
 
 def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
+    from .pdf_layout import build_pdf_document_map, ocr_layout_words
+
     try:
         import fitz
     except ImportError as exc:
@@ -501,6 +506,7 @@ def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
     }
 
     pages: list[dict[str, Any]] = []
+    layouts: list[tuple[list[dict], list[dict]]] = []
     ocr_attempted = 0
     ocr_used = 0
     ocr_engine: str | None = None
@@ -516,15 +522,28 @@ def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
 
             needs_ocr, reasons = _quality_gate(digital_text)
             ocr_text = ""
+            words = [{"text": word[4], "bbox": list(fitz.Rect(word[:4]) * page.rotation_matrix)}
+                     for word in page.get_text("words")]
+            alternate_words = []
 
             if needs_ocr:
                 if ocr_engine is None:
                     ocr_engine = _tesseract_version()
                 ocr_attempted += 1
                 pix = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
-                ocr_text = _ocr_image(pix.tobytes("png"))
+                image_bytes = pix.tobytes("png")
+                ocr_text = _ocr_image(image_bytes)
                 if ocr_text.strip():
                     ocr_used += 1
+                    page_box = list(page.rect)
+                    alternate_words = ocr_layout_words(_ocr_image(image_bytes, layout_mode=6), page_box)
+                    sparse = page.get_pixmap(matrix=fitz.Matrix(3.0, 3.0), alpha=False)
+                    sparse_words = ocr_layout_words(_ocr_image(sparse.tobytes("png"), layout_mode=11), page_box)
+                    if not words:
+                        words = sparse_words
+                    else:
+                        alternate_words.extend(sparse_words)
+            layouts.append((words, alternate_words))
 
             effective_text = digital_text
             effective_source = "digital"
@@ -559,9 +578,11 @@ def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
 
     apply_document_visual_escalation(pages)
 
+    document_map = build_pdf_document_map(pages, layouts) if ocr_attempted else None
     return {
         "kind": "pdf",
         "pages": pages,
+        **({"document_map": document_map} if document_map is not None else {}),
         "summary": {
             "page_count": len(pages),
             "ocr_required_pages": sum(1 for p in pages if p["ocr_required"]),

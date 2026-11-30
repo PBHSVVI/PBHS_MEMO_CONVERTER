@@ -230,7 +230,9 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         page = question.get("source_page")
         source_offset = question.get("source_character_offset")
         observations = [e for e in visual["evidence"] if e.get("effective") is True and e.get("page") == page
-                        and str(e.get("owned_question_ref") or e.get("question_ref")) == qid]
+                        and str(e.get("owned_question_ref") or e.get("question_ref")) == qid
+                        and (not question.get("source_region_asset")
+                             or e.get("rendered_asset_ref") == question["source_region_asset"])]
         segments = question.get("visual_solution_segments", [])
         linked_ids = {s.get("interpretation_evidence_id") for s in segments}
         linked_ids.update(s.get("evidence_id") for s in segments)

@@ -17,7 +17,7 @@ from .math_notation import (
 )
 from .mathematical_consistency import check_canonical_mathematics
 from .metadata import MetadataValidationError, extract_assessment_month, resolve_document_metadata
-from .structure import MAJOR_QUESTION_BOUNDARY_RE, find_question_ids, parse_mark_points
+from .structure import MAJOR_QUESTION_BOUNDARY_RE, find_question_ids, flatten_units, observed_document_total, parse_mark_points
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
@@ -57,7 +57,7 @@ DEFAULT_DESCRIPTOR = {
 }
 
 QUESTION_TOKEN_RE = re.compile(
-    r"(?m)(?:^|\n)[ \t]*(\d{1,2}(?:\.\d{1,2}){0,2})\.?(?=\s|$|\t)"
+    r"(?m)(?:^|\n)[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?(?=\s|$|\t)"
 )
 OR_LINE_RE = re.compile(r"(?im)^\s*OR\s*$")
 TOTAL_RE = re.compile(r"(?i)\bTOTAL\s*[:=-]?\s*(\d{1,3})\b")
@@ -466,8 +466,8 @@ def _source_records(
     units = content.get("units")
     if units is None:
         records = []
-        for block_index, page in enumerate(content.get("pages", [])):
-            text = page.get("effective_text", "")
+        for block_index, block in enumerate(flatten_units(normalized)):
+            text = block["source"]
             if not text.strip():
                 continue
             records.append({
@@ -479,7 +479,7 @@ def _source_records(
                     "text": text,
                     "equations": [],
                     "content_role": "other",
-                    "source_ref": {"file_id": "source_1", "page": int(page.get("page") or 1)},
+                    "source_ref": {"file_id": "source_1", "page": int(block.get("page") or 1)},
                 }],
             })
         return records, max([p.get("page", 1) for p in content.get("pages", [])] or [1]), []
@@ -2923,7 +2923,7 @@ def build_canonical_memo(
             subtotal_by_major.setdefault(int(resolved_major), int(subtotal["value"]))
             continue
         explicit_owner = str(subtotal.get("after_question") or "").strip()
-        if re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,2}", explicit_owner):
+        if re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,3}", explicit_owner):
             subtotal_by_major.setdefault(
                 int(explicit_owner.split(".")[0]), int(subtotal["value"])
             )
@@ -3044,19 +3044,24 @@ def build_canonical_memo(
         int(value) for value in TOTAL_RE.findall(all_text)
         if 1 <= int(value) <= 999
     ]
-    observed_final = totals_found[-1] if totals_found else None
+    document_map = normalized["content"].get("document_map")
+    observed_final = (
+        observed_document_total(normalized) if document_map else totals_found[-1] if totals_found else None
+    )
     computed_final = sum(int(q["subtotal"]["computed"] or 0) for q in questions)
     expected_final = observed_final
 
     source = ingestion.get("source", {})
     document_id = "memo_" + str(source.get("sha256", normalized.get("job_id", "unknown")))[:24]
 
+    metadata_text = (document_map or {}).get("header_text") or all_text
     try:
         metadata = resolve_document_metadata(
-            all_text,
+            metadata_text,
             job.get("teacher_metadata"),
             teacher_metadata_revision=int(job.get("teacher_metadata_revision") or 0),
             require_missing_review="teacher_metadata" in job,
+            filing_metadata=job.get("filing_metadata") if document_map else None,
         )
     except MetadataValidationError as exc:
         raise CanonicalizationError(
@@ -3084,8 +3089,16 @@ def build_canonical_memo(
             "message": "The source contains contradictory document metadata.",
             "suggestions": [{"conflicting_fields": sorted(metadata["source_conflicts"])}],
         })
+    if metadata["filing_conflicts"]:
+        new_issues.append({
+            "level": "amber",
+            "category": "document_metadata_source_conflict",
+            "affected_id": None,
+            "message": "The assessment cover and the saved filing details disagree.",
+            "suggestions": [{"conflicting_fields": metadata["filing_conflicts"]}],
+        })
 
-    assessment_month = extract_assessment_month(all_text, metadata["effective"]["year"])
+    assessment_month = extract_assessment_month(metadata_text, metadata["effective"]["year"])
     memo: dict[str, Any] = {
         "schema_version": "1.0",
         "document_id": document_id,
