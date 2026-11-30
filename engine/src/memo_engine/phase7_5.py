@@ -541,6 +541,7 @@ def _apply_replace_mark_points(
         )
 
     points: list[dict[str, Any]] = []
+    source_scheme = patch.get("_bounded_source_scheme") is True
     for item in raw_points:
         if not isinstance(item, dict):
             return None, _issue(
@@ -570,6 +571,7 @@ def _apply_replace_mark_points(
             "source": item.get("source")
             or f"{count}{item.get('code') or ''} {descriptor}".strip(),
             "notation": "teacher_confirmed",
+            **({"alternative": item.get("alternative", 0)} if source_scheme else {}),
         })
 
     teacher_marking_text = "\n".join(
@@ -577,8 +579,17 @@ def _apply_replace_mark_points(
         for item in points
         if str(item.get("source") or "").strip()
     )
-    total, calc_mode = effective_mark_total(points, teacher_marking_text)
     observed = question.get("printed_marks")
+    if source_scheme:
+        branch_count = 1 + sum(line.strip().upper() == "OR" for line in patch.get("solution_lines", []))
+        if any(type(point["alternative"]) is not int or not 0 <= point["alternative"] < branch_count for point in points):
+            return None, _issue("correction_mark_scheme_invalid", affected_id, "Match each set of marks to its complete method.")
+        branch_totals = [sum(point["count"] for point in points if point["alternative"] == branch) for branch in range(branch_count)]
+        if any(not total or (observed is not None and total != int(observed)) for total in branch_totals):
+            return None, _issue("correction_mark_total_invalid", affected_id, "Each complete method must match the printed marks.")
+        total, calc_mode = max(branch_totals), "alternative_max" if branch_count > 1 else "additive"
+    else:
+        total, calc_mode = effective_mark_total(points, teacher_marking_text)
     if observed is not None and total != int(observed):
         return None, _issue(
             "correction_mark_total_invalid",
@@ -760,6 +771,29 @@ def _apply_replace_item_content(
             f"Confirmed correction {correction_id} could not resolve Question {target_id}.",
         )
 
+    reviewed_source_guideline = category in {"source_marking_clarification", "source_guideline_unverified"} and any(
+        row.get("category") == category and row.get("affected_id") == target_id
+        and any(suggestion.get("clarification") and suggestion.get("source_block_index") == source_block
+                for suggestion in row.get("suggestions") or [])
+        for row in structure.get("exceptions", [])
+    )
+    figure_selection = patch.get("figure_selection")
+    figure = None
+    if figure_selection is not None or (reviewed_source_guideline and question.get("source_review_assets")):
+        from .luna_conversion import _figure
+
+        try:
+            if not reviewed_source_guideline or not isinstance(figure_selection, dict) or target_id != replacement_id:
+                raise ValueError("Figure selection is outside the reviewed question")
+            candidates = [asset for asset in question.get("source_review_assets", [])
+                          if asset["path"] == figure_selection.get("path") and asset["page"] == question.get("source_page")]
+            if len(candidates) != 1 or figure_selection.get("bounds") is None:
+                raise ValueError("Figure selection does not identify a source region")
+            figure = _figure(candidates[0], target_id, figure_selection["bounds"], provider="teacher_confirmed")
+        except (KeyError, TypeError, ValueError):
+            return None, _issue("correction_evidence_unresolved", target_id,
+                                "Select the complete figure within this question's source image.")
+
     raw_question = patch.get("question_text")
     question_text = str(raw_question or "").strip()
     raw_lines = patch.get("solution_lines")
@@ -771,7 +805,7 @@ def _apply_replace_item_content(
     solution_lines = [line.strip() for line in raw_lines if line.strip()]
     points = patch.get("mark_points")
     rename_requested = replacement_id != target_id
-    if not question_text and not solution_lines and points is None and not rename_requested:
+    if not question_text and not solution_lines and points is None and not rename_requested and not figure:
         return None, _issue(
             "correction_content_invalid", target_id,
             f"Confirmed correction {correction_id} contains no replacement content.",
@@ -794,6 +828,7 @@ def _apply_replace_item_content(
         )
     if points is not None:
         mark_patch = dict(patch)
+        mark_patch["_bounded_source_scheme"] = reviewed_source_guideline
         # Reuse the strict mark-point validator on a temporary structure so the
         # content mutation remains atomic if the marking scheme is invalid.
         supplied_total = patch.get("printed_marks")
@@ -820,17 +855,13 @@ def _apply_replace_item_content(
         trial_question = _question(trial, target_id, source_block)
         normalized_points = list((trial_question or {}).get("mark_points") or [])
         reviewed_category = patch.get("source_exception_category") or category
-        reviewed_source_guideline = category == "source_marking_clarification" and any(
-            row.get("category") == category and row.get("affected_id") == target_id
-            and any(suggestion.get("clarification") and suggestion.get("source_block_index") == source_block
-                    for suggestion in row.get("suggestions") or [])
-            for row in structure.get("exceptions", [])
-        )
         if (reviewed_source_guideline or reviewed_category in {
             "marking_interpretation_review", "mathematical_consistency_conflict", "post_correction_source_decision",
         }) and patch.get("reinterpretation_method") in {"structured_content_editor", "structured_numbered_marking"}:
             for point in normalized_points:
                 point["notation"] = "teacher_scheme_confirmed"
+        if reviewed_source_guideline:
+            trial_question["teacher_source_scheme"] = True
         mark_total = (applied_marks or {}).get("mark_total")
         calc_mode = (applied_marks or {}).get("mark_calculation_mode")
         trial_question["teacher_marking_text"] = "\n".join(
@@ -861,6 +892,11 @@ def _apply_replace_item_content(
             **({"shared_prompt_confirmed": True} if category == "post_correction_source_decision"
                and question_text and question.get("printed_marks") is None else {}),
         }
+    if figure:
+        trial_question["spatial_visual_groups"] = figure
+        # The teacher's region supersedes previous diagram steps. Source
+        # provenance and saved conversion records remain available separately.
+        trial_question.pop("primary_source_routes", None)
     trial_question["correction_overlay"] = {
         "correction_id": correction_id,
         "operation": "replace_item_content",

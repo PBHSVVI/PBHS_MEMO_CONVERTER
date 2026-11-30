@@ -6,7 +6,7 @@ import pymupdf
 import pytest
 
 from engine.src.memo_engine.ai_router import ProviderError
-from engine.src.memo_engine.canonical import _blocks_from_segments
+from engine.src.memo_engine.canonical import _blocks_from_segments, _content_segments
 from engine.src.memo_engine.corrections import apply_confirmed_corrections
 from engine.src.memo_engine.luna_conversion import (
     CONVERTER_ISSUE, TEACHER_DECISION, SourceGuidelineConverter, _admission_packet, _exception, _expanded_source,
@@ -213,3 +213,33 @@ def test_confirmed_inline_math_remains_editable_without_promoting_prose():
     assert not issues
     assert [block["type"] for block in blocks] == ["math", "math", "prose"]
     assert [block["math"]["canonical_latex"] for block in blocks[:2]] == working[:2]
+
+
+def test_source_diagram_correction_requires_owned_bounds_and_preserves_working():
+    path = "internal/visual/regions/question.png"
+    asset = {"path": path, "page": 1, "question_refs": ["8.2"], "preservation_method": "source_crop",
+             "sha256": "a" * 64, "size_bytes": 5000, "pixel_width": 400, "pixel_height": 260,
+             "page_bbox": [0, 0, 200, 300], "render_bbox": [0, 50, 200, 180], "owned_bbox": [0, 65, 200, 165]}
+    question = {"question_id": "8.2", "source_page": 1, "source_block_index": 3, "printed_marks": 1,
+                "source_review_assets": [asset], "computed_shorthand_marks": 0}
+    exception = {"category": CONVERTER_ISSUE, "affected_id": "8.2", "suggestions": [
+        {"source_block_index": 3, "clarification": {"reason": "Select the complete source figure."}}]}
+    patch = {"category": CONVERTER_ISSUE, "operation": "replace_item_content", "affected_id": "8.2",
+             "target_id": "8.2", "source_block_index": 3, "solution_lines": ["y=5"],
+             "mark_points": [{"count": 1, "code": "A", "descriptor": "Graph", "source": "A", "semantic": "accuracy"}],
+             "reinterpretation_method": "structured_content_editor"}
+    structure = {"questions": [question], "exceptions": [exception], "summary": {}}
+    def apply(selection):
+        correction = {"id": "figure", "confirmation_status": "confirmed",
+                      "proposed_patch": {**patch, "figure_selection": selection}}
+        return apply_confirmed_corrections(structure, {}, [correction])
+
+    for invalid in (None, {"path": "another.png", "bounds": [100, 200, 900, 800]},
+                    {"path": path, "bounds": [100, 0, 900, 1000]}):
+        _, applied, issues = apply(invalid)
+        assert not applied and issues[0]["category"] == "correction_evidence_unresolved"
+    result, applied, issues = apply({"path": path, "bounds": [100, 200, 900, 800]})
+    assert len(applied) == 1 and not issues and not result["exceptions"]
+    working, figure = _content_segments(result["questions"][0], [])
+    assert working["text"] == "y=5" and figure["figure"]["rendered_asset_ref"] == path
+    assert not build_semantic_plan(result)[1]

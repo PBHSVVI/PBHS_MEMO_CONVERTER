@@ -15,7 +15,7 @@ from .openai_credit import PBHS_URL
 from .primary_guideline import _arr, _obj, fingerprint, packed, source_packet
 from .rolling_credit import Phase107CreditRPC, RollingRequestLedger
 from .semantic import build_semantic_plan
-from .simple_guideline import AUTHOR, CHECKS, MODERATOR, VERIFY, compile_guideline, evaluate, guideline_schema, project, review_schema, verification_candidate
+from .simple_guideline import AUTHOR, CHECKS, MODERATOR, VERIFY, compile_guideline, display_latex, evaluate, guideline_schema, project, review_schema, verification_candidate
 from .visual_evidence import spatial_visual_groups
 
 
@@ -160,10 +160,12 @@ def _figure_decision(draft, review, verify):
                            and verdict["figure_verified"])
 
 
-def _figure(asset, qid, bounds):
+def _figure(asset, qid, bounds, *, provider="openai"):
     if bounds is None:
         return []
     x0, y0, x1, y1 = asset["render_bbox"]
+    if not isinstance(bounds, list) or len(bounds) != 4 or any(type(value) is not int for value in bounds):
+        raise ValueError("A figure selection must have four integer coordinates")
     left, top, right, bottom = bounds
     if not (0 <= left < right <= 1000 and 0 <= top < bottom <= 1000):
         raise ValueError("The independently checked figure bounds are outside the crop")
@@ -173,7 +175,7 @@ def _figure(asset, qid, bounds):
         "question_ref": qid, "owned_question_ref": qid, "page": asset["page"],
         "kind": "diagram_entry", "association_status": "owned", "rendered_asset_ref": asset["path"],
         "source_page_bbox": rect, "effective": True, "confidence": 1.0,
-        "provider": "openai", "transcription": "Original answer diagram",
+        "provider": provider, "transcription": "Original source diagram",
     }], [asset])
     if len(groups) != 1 or not groups[0]["reliable"]:
         raise ValueError("The diagram failed source ownership and geometry validation")
@@ -223,16 +225,53 @@ def _exception(question, asset, result):
         "rendered_asset_ref": asset["path"], "source_page": asset["page"],
         "source_block_index": question.get("source_block_index"),
     }
-    if teacher:
+    figure_options = question.get("source_review_assets") or []
+    issues = result.get("issues") or []
+    retained = result.get("retained_primary")
+    revised = moderator.get("revision") or {}
+    draft = (result.get("guideline") or (None if retained else revised.get("routes") and revised) or primary)
+    routes = [{**route, "lines": [{**line, **({"latex": display_latex(line["latex"])} if line.get("latex") else {})}
+                                  for line in route["lines"]]} for route in draft.get("routes") or []]
+    if routes or figure_options:
+        verification = result.get("verification") or {}
+        if teacher:
+            reason = moderator["explanation"]
+        elif retained:
+            reason = "The later calculation disagreed with the source working. Check the retained working and the marked steps."
+        elif "route_marks_differ_from_print" in issues:
+            reason = "The proposed marks do not add up to the printed allocation. Check which steps earn marks."
+        elif verification.get("explanation"):
+            reason = verification["explanation"]
+        elif result.get("guideline") and figure_options:
+            reason = "Select the complete figure on the source image. Keep the working and marking below if they match the source."
+        else:
+            reason = moderator.get("explanation") or "Check the proposed working and marking against the original."
         suggestion["clarification"] = {
-            "reason": moderator["explanation"], "recommendation": primary["explanation"],
-            "routes": primary["routes"],
+            "reason": reason, "recommendation": (primary["explanation"] if teacher else ""),
+            "routes": routes, "printed_marks": question.get("printed_marks"),
+            "verified_working": bool(result.get("guideline") or (verification and all(verification.get(name) for name in CHECKS))),
+            "figure_options": [{"path": option["path"], "page": option["page"],
+                                "owned_bounds": _owned_image_bounds(option)} for option in figure_options],
         }
     return {"category": TEACHER_DECISION if teacher else CONVERTER_ISSUE,
             "level": "amber" if teacher else "red", "affected_id": question["question_id"],
             "message": "Confirm the marking intention shown in the source." if teacher else
                        "Some working still needs a conversion check. Your source and saved decisions are available.",
             "suggestions": [suggestion]}
+
+
+def _owned_image_bounds(asset):
+    x0, y0, x1, y1 = asset["render_bbox"]
+    left, top, right, bottom = asset["owned_bbox"]
+    import math
+    return [math.ceil((left-x0)*1000/(x1-x0)), math.ceil((top-y0)*1000/(y1-y0)),
+            math.floor((right-x0)*1000/(x1-x0)), math.floor((bottom-y0)*1000/(y1-y0))]
+
+
+def _review_assets(question, asset, questions, source, store_crop):
+    expanded, image = _expanded_source(source, asset, questions)
+    store_crop(expanded["path"], image)
+    question["source_review_assets"] = [asset, expanded]
 
 
 class SourceGuidelineConverter:
@@ -514,13 +553,19 @@ class SourceGuidelineConverter:
                 records[qid] = {**records[qid], **outcome, "bounded_recovery": True, "admitted": candidate is not None}
         source_assets = {str(asset["question_refs"][0]): asset for asset in visual["assets"]
                          if len(asset.get("question_refs") or []) == 1}
-        for q in structure["questions"]:
+        for q in result["questions"]:
             qid = str(q["question_id"])
             if qid in records and qid not in projected:
+                if _figure_expected(q) or recovery.get(qid, {}).get("figure"):
+                    _review_assets(q, source_assets[qid], structure["questions"], source, store_crop)
                 result["exceptions"].append(_exception(q, source_assets[qid], records[qid]))
             elif qid in recovery and qid not in projected:
-                result["exceptions"].append({"category": CONVERTER_ISSUE, "level": "red", "affected_id": qid,
-                                             "message": "The shared source figure still needs a conversion check."})
+                if _figure_expected(q) or recovery[qid].get("figure"):
+                    _review_assets(q, source_assets[qid], structure["questions"], source, store_crop)
+                result["exceptions"].append(_exception(q, source_assets[qid], {
+                    "primary": {"decision": "insufficient", "explanation": "", "routes": []},
+                    "moderation": {"decision": "insufficient", "explanation": "Select the shared diagram on the source image."},
+                }))
         for index, question in enumerate(result["questions"]):
             qid = str(question["question_id"])
             if qid in projected:

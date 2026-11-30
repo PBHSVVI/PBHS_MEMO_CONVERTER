@@ -92,16 +92,17 @@ def review(page):
         page.screenshot(path=WORK / "browser-review-no-decision.png", animations="disabled")
         return
     card.locator("h3").wait_for()
+    queue_size = page.locator("#issueJump option").count()
     page.screenshot(path=WORK / "browser-review-desktop.png", animations="disabled", full_page=True)
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path=WORK / "browser-review-mobile.png", animations="disabled", full_page=True)
     authorized = json.loads(base64.b64decode(os.environ["MEMO_PHASE1010_TEACHER_DECISIONS"], validate=True))
-    recorded = []
-    for _ in range(12):
+    recorded, interactions = [], {}
+    for _ in range(max(12, queue_size * 2)):
         title = card.locator("h3").inner_text(timeout=5_000)
         qid = title.rsplit(" ", 1)[-1]
-        if (qid not in authorized or qid in recorded or
-                not re.search(authorized[qid]["reason_pattern"], card.inner_text(), re.IGNORECASE)):
+        if (qid not in authorized or qid in recorded or not re.search(authorized[qid].get("reason_pattern", "."),
+                                                                    card.inner_text(), re.IGNORECASE)):
             next_review = page.locator("#nextReview")
             if not next_review.is_enabled() or len(recorded) == len(authorized):
                 break
@@ -109,21 +110,59 @@ def review(page):
             page.wait_for_function("old => document.querySelector('#decisionCard h3')?.textContent !== old", arg=title)
             continue
         entry = authorized[qid]
-        page.locator("#editDecision").click()
-        page.locator("#contentSolution").fill("\n".join(entry["solution_lines"]))
-        page.locator("#contentMarking").fill("\n".join(f"{mark['count']}{mark['code']} {mark['descriptor']}"
-                                                       for mark in entry["mark_points"]))
-        page.locator("#submitContent").click()
+        actions, entered = 0, 0
+        if page.locator("#sourceFigureChoice").is_visible():
+            if "figure_bounds" not in entry:
+                break
+            page.locator("#sourceFigureChoice").select_option("1")
+            image = page.locator("#sourceFigureImage")
+            image.wait_for()
+            page.wait_for_function("() => document.querySelector('#sourceFigureImage')?.naturalWidth > 0")
+            image.scroll_into_view_if_needed()
+            box = image.bounding_box()
+            left, top, right, bottom = entry["figure_bounds"]
+            def coordinates(x, y):
+                return box["x"] + x * box["width"] / 1000, box["y"] + y * box["height"] / 1000
+            page.mouse.move(*coordinates(left, top))
+            page.mouse.down()
+            page.mouse.move(*coordinates(right, bottom), steps=5)
+            page.mouse.up()
+            page.locator(".selectedSourceFigure").wait_for()
+            page.screenshot(path=WORK / f"browser-figure-{len(recorded)+1}.png", animations="disabled", full_page=True)
+            actions += 2
+        if entry.get("accept_suggestion"):
+            submit = page.locator("#acceptDecision")
+        else:
+            page.locator("#editDecision").click()
+            actions += 1
+            if "solution_lines" in entry:
+                working = "\n".join(entry["solution_lines"])
+                page.locator("#contentSolution").fill(working)
+                entered += len(working)
+            if "mark_points" in entry or "marking_text" in entry:
+                marks = entry.get("marking_text") or "\n".join(f"{mark['count']}{mark['code']} {mark['descriptor']}" for mark in entry["mark_points"])
+                page.locator("#contentMarking").fill(marks)
+                entered += len(marks)
+            submit = page.locator("#submitContent")
+        with page.expect_response(lambda r: r.url.endswith("/functions/v1/submit-correction") and r.request.method == "POST") as proposed:
+            submit.click()
+        if not proposed.value.ok:
+            raise ValueError("The teacher correction could not be previewed")
         page.locator("#confirm").wait_for()
         page.screenshot(path=WORK / f"browser-preview-{len(recorded)+1}.png", animations="disabled", full_page=True)
-        page.locator("#confirm").click()
+        with page.expect_response(lambda r: r.url.endswith("/functions/v1/confirm-correction") and r.request.method == "POST") as confirmed:
+            page.locator("#confirm").click()
+        if not confirmed.value.ok or not confirmed.value.json().get("staged"):
+            raise ValueError("The teacher correction was not durably confirmed")
         recorded.append(qid)
+        interactions[qid] = {"actions": actions + 2, "characters_entered": entered}
+        (WORK / "review.json").write_text(json.dumps({"queue_size": queue_size, "confirmed": recorded,
+                                                       "interactions": interactions, "browser": True}), encoding="utf-8")
         page.wait_for_function("() => document.querySelector('#proposalPanel').classList.contains('hide')")
         if not card.is_visible():
             break
     if not recorded:
         return
-    (WORK / "review.json").write_text(json.dumps({"confirmed": recorded, "browser": True}), encoding="utf-8")
     if page.locator("#applyBatch").is_visible():
         with page.expect_response(lambda r: r.url.endswith("/functions/v1/resume-correction") and r.request.method == "POST") as event:
             page.locator("#applyBatch").click()

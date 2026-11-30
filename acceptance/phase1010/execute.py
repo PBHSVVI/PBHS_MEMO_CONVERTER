@@ -75,12 +75,21 @@ def main(mode):
     attempt = 2 if mode == "recheck" else 1
     if original["id"] != upload["job_id"] or original["status"] != "dispatched" or original["attempt_count"] != attempt:
         raise ValueError("Isolated teacher upload proof is missing")
-    credit = Phase107CreditRPC(approved, os.environ["MEMO_PHASE107_WORKER_TOKEN"])
-    before = credit.balance()
-    if before["outstanding_nusd"] or before["uncertain_nusd"] or before["phase107_remaining_nusd"] <= 0:
-        raise ValueError("Isolated credit preflight did not pass")
-    examples = json.loads(base64.b64decode(os.environ["MEMO_PHASE108_GOLD_EXAMPLES"], validate=True))
-    converter = SourceGuidelineConverter(job_id=job_id, trial=trial, credit_db=approved, env=os.environ, examples=examples)
+    saved_run = os.environ.get("MEMO_PHASE1013_REPLAY_RUN")
+    if saved_run:
+        from acceptance.phase1010.rehearsal import SavedReviewConverter
+        if os.environ.get("OPENAI_API_KEY") or os.environ.get("MEMO_PHASE107_WORKER_TOKEN"):
+            raise ValueError("The saved browser rehearsal cannot receive inference credentials")
+        credit, before = None, None
+        converter = SavedReviewConverter(approved, trial, job_id, saved_run)
+    else:
+        credit = Phase107CreditRPC(approved, os.environ["MEMO_PHASE107_WORKER_TOKEN"])
+        before = credit.balance()
+        if (before["outstanding_nusd"] or before["uncertain_nusd"] or (mode != "recheck" and
+                min(before["phase107_remaining_nusd"], before["pilot_remaining_nusd"]) < 803_210_875)):
+            raise ValueError("Isolated credit preflight did not pass")
+        examples = json.loads(base64.b64decode(os.environ["MEMO_PHASE108_GOLD_EXAMPLES"], validate=True))
+        converter = SourceGuidelineConverter(job_id=job_id, trial=trial, credit_db=approved, env=os.environ, examples=examples)
     log = work / f"{mode}.log"
     with log.open("w", encoding="utf-8") as output:
         with contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
@@ -92,7 +101,8 @@ def main(mode):
     finish = db.get_job(job_id)
     (work / "job-status").write_text(finish["status"], encoding="utf-8")
     details = {"status": finish["status"], "stage": finish["stage"], "error_code": finish.get("error_code"),
-               "before_credit": before, "after_credit": credit.balance(), "worker_exit_code": result}
+               "before_credit": before, "after_credit": credit.balance() if credit else None, "worker_exit_code": result,
+               "saved_response_rehearsal": bool(saved_run)}
     files = {"upload.json": (work / "upload.json").read_bytes(), "worker.log": log.read_bytes()}
     if (work / "browser-upload.png").is_file():
         files["browser-upload.png"] = (work / "browser-upload.png").read_bytes()
@@ -110,7 +120,7 @@ def main(mode):
         if finish["status"] == "complete":
             files[name] = db.download_object(BUCKET, f"{prefix}/output/{name}")
     rows = db._request_json("POST", f"/storage/v1/object/list/{BUCKET}",
-                            body={"prefix": f"{prefix}/internal/source-guidelines", "limit": 80})
+                            body={"prefix": f"{prefix}/internal/source-guidelines", "limit": 200})
     for row in rows:
         name = row["name"]
         if name.endswith(("-primary.json", "-moderation.json", "-verification.json", "-receipt.json")):
@@ -120,7 +130,7 @@ def main(mode):
     run_id = os.environ['GITHUB_RUN_ID'] + ("1" if mode == "recheck" else "")
     destination = f"{trial.owner_id}/phase108-comparisons/{run_id}"
     details["private_archive_sha256"] = publish(approved, destination, "phase109-comparison.json", files)
-    print("Phase 10.11 summary " + json.dumps(details, sort_keys=True))
+    print("Phase 10.13 summary " + json.dumps(details, sort_keys=True))
 
 
 if __name__ == "__main__":

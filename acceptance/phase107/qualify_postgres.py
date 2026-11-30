@@ -15,6 +15,7 @@ IMAGE = "public.ecr.aws/supabase/postgres:17.11.0.006"
 SQL = Path(__file__).with_name("rolling-credit.proposed.sql")
 HTTPS_SQL = Path(__file__).with_name("rolling-credit-https.sql")
 VERIFICATION_SQL = Path(__file__).parent.parent / "phase108" / "verification-slot.sql"
+PHASE1013_SQL = Path(__file__).with_name("phase1013-limits.sql")
 TOKEN = "d" * 64
 JOB = "34567890-0000-4000-8000-012345678901"
 SOURCE = "a" * 64
@@ -146,6 +147,23 @@ def qualified(container):
     assert receipt(ITEMS[0], purpose="verification", response="resp_verify", priced=20, upper=20) == "t"
     claim(ITEMS[0], 50, "verification", request=102, failure="unique constraint")
     assert balance()["phase107_commitment_nusd"] == 90
+    history = sql("SELECT md5(jsonb_agg(to_jsonb(r) ORDER BY item,purpose)::text) FROM memo_credit.receipt r;", worker=False)
+    sql(PHASE1013_SQL.read_text(), worker=False)
+    assert sql("SELECT md5(jsonb_agg(to_jsonb(r) ORDER BY item,purpose)::text) FROM memo_credit.receipt r;", worker=False) == history
+    assert balance()["phase107_remaining_nusd"] == 999_999_910
+    assert balance()["pilot_remaining_nusd"] == 3_644_279_910
+    sql("UPDATE memo_credit.account SET allowed_items=ARRAY(SELECT lpad(n::text,64,'0') FROM generate_series(1,30) n);", worker=False)
+    sql("UPDATE memo_credit.account SET allowed_items=ARRAY(SELECT lpad(n::text,64,'0') FROM generate_series(1,31) n);",
+        worker=False, failure="account_allowed_items_check")
+    extra_item = f"{'30':0>64}"
+    sql(f"UPDATE memo_credit.account SET request_limits=request_limits || jsonb_build_object('{extra_item}', jsonb_build_object('primary',100));",
+        worker=False)
+    claim(extra_item, 101, request=199, failure="CREDIT_REQUEST_CAP_EXCEEDED")
+    assert claim(extra_item, 100, request=199) == "t"
+    sql("SELECT public.pbhs_phase107_balance();", role="authenticated", failure="permission denied")
+    seed(settled=3_991_000_000, historical_headroom=0)
+    assert claim(ITEMS[0], 9_000_000) == "t"
+    claim(ITEMS[1], 1, failure="CREDIT_BUDGET_EXHAUSTED")
     print("PASS: concurrent claims, two ceilings, rollback, reconnect, missing/uncertain receipts, expiry,")
     print("invalid entries, scope, permission denial, duplicate claim/dispatch/receipt, valid settlement release.")
 

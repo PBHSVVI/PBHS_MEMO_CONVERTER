@@ -882,6 +882,38 @@ def _source_ref(segment: dict[str, Any]) -> list[dict[str, Any]]:
     return [ref] if isinstance(ref, dict) else []
 
 
+def _spatial_content(qdata: dict[str, Any]) -> list[dict[str, Any]]:
+    spatial_groups = [
+        group for group in qdata.get("spatial_visual_groups") or []
+        if isinstance(group, dict) and group.get("reliable")
+    ]
+    return [{
+        "text": "",
+        "content_role": "figure",
+        "source_ref": {"file_id": "source_1", "page": group.get("page")},
+        "evidence_order": int(group.get("evidence_order") or 0),
+        "interpretation_evidence_id": group.get("primary_step_id"),
+        "figure": {
+            "asset_id": group.get("asset_id"),
+            "semantic_role": "visual_answer",
+            "spatial_semantics_required": True,
+            "preservation_method": group.get("preservation_method"),
+            "spatial_visual_group_id": group.get("spatial_visual_group_id"),
+            "source_question_id": (
+                qdata.get("source_question_id") or group.get("source_question_id")
+            ),
+            "owner_question_id": qdata.get("question_id") or group.get("owner_question_id"),
+            "source_page": group.get("page"),
+            "crop_bounds": group.get("crop_bounds"),
+            "owned_bbox": group.get("owned_bbox"),
+            "page_bbox": group.get("page_bbox"),
+            "evidence_bbox_union": group.get("evidence_bbox_union"),
+            "visual_evidence_ids": group.get("visual_evidence_ids"),
+            "rendered_asset_ref": group.get("rendered_asset_ref"),
+        },
+    } for group in spatial_groups]
+
+
 def _content_segments(
     qdata: dict[str, Any],
     source_segments: list[dict[str, Any]],
@@ -910,7 +942,7 @@ def _content_segments(
                     "teacher_correction_id": override.get("correction_id"),
                 }
                 for line in lines
-            ]
+            ] + _spatial_content(qdata)
 
     classified_source = [_classified_source_segment(segment) for segment in source_segments]
     native_figure_source = [
@@ -925,10 +957,6 @@ def _content_segments(
         ]
 
     visual_segments = qdata.get("visual_solution_segments")
-    spatial_groups = [
-        group for group in qdata.get("spatial_visual_groups") or []
-        if isinstance(group, dict) and group.get("reliable")
-    ]
     visual_content: list[dict[str, Any]] = []
     if isinstance(visual_segments, list):
         visual_content.extend([
@@ -949,31 +977,7 @@ def _content_segments(
             for segment in visual_segments
             if str(segment.get("text") or "").strip()
         ])
-    visual_content.extend({
-        "text": "",
-        "content_role": "figure",
-        "source_ref": {"file_id": "source_1", "page": group.get("page")},
-        "evidence_order": int(group.get("evidence_order") or 0),
-        "interpretation_evidence_id": group.get("primary_step_id"),
-        "figure": {
-            "asset_id": group.get("asset_id"),
-            "semantic_role": "visual_answer",
-            "spatial_semantics_required": True,
-            "preservation_method": group.get("preservation_method"),
-            "spatial_visual_group_id": group.get("spatial_visual_group_id"),
-            "source_question_id": (
-                qdata.get("source_question_id") or group.get("source_question_id")
-            ),
-            "owner_question_id": qdata.get("question_id") or group.get("owner_question_id"),
-            "source_page": group.get("page"),
-            "crop_bounds": group.get("crop_bounds"),
-            "owned_bbox": group.get("owned_bbox"),
-            "page_bbox": group.get("page_bbox"),
-            "evidence_bbox_union": group.get("evidence_bbox_union"),
-            "visual_evidence_ids": group.get("visual_evidence_ids"),
-            "rendered_asset_ref": group.get("rendered_asset_ref"),
-        },
-    } for group in spatial_groups)
+    visual_content.extend(_spatial_content(qdata))
     if visual_content:
         for segment in visual_content:
             figure = segment.get("figure")
@@ -1412,7 +1416,7 @@ def _marking_points_for_alternatives(
     """
     source_branch_count = max(1, len(alternative_blocks))
 
-    interpreted = qdata.get("primary_source_proof") or qdata.get("marking_interpretation")
+    interpreted = qdata.get("primary_source_proof") or qdata.get("marking_interpretation") or qdata.get("teacher_source_scheme")
     if interpreted and any(point.get("alternative",0) for point in qdata.get("mark_points") or []):
         raw_mark_branches=[""]*source_branch_count
         parsed_mark_branches=[[p for p in qdata["mark_points"] if p.get("alternative",0)==index] for index in range(source_branch_count)]
