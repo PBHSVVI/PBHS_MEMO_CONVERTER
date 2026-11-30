@@ -92,6 +92,8 @@ def _source_review(review, tasks, source_sha):
         guideline, issues = compile_guideline(reading["guideline"], packet)
         rows[qid] = {"guideline": guideline, "issues": issues,
                      "moderation": {"decision": "independent_source_review", "explanation": reading["source_review"]}}
+        if reading.get("prior_item_digest"):
+            rows[qid]["prior_item_digest"] = reading["prior_item_digest"]
     return rows
 
 
@@ -109,23 +111,29 @@ def _figures(item):
             for block in route["blocks"] if block["type"] == "figure"}
 
 
-def consolidate(reference, candidate, validation, tasks, trusted, rows, decisions):
+def consolidate(reference, candidate, validation, tasks, trusted, rows, decisions, context_figures=()):
     """Keep accepted leaves exact, replace only fully supported leaves, and add no unverified marks."""
     final = copy.deepcopy(reference)
     previous = _items(final)
     proposed = _items(candidate)
     accepted = set(trusted)
+    reviewed_baseline = set()
     if set(tasks) - previous.keys() or set(trusted) - tasks.keys():
         raise ValueError("Scored source structure and baseline differ")
     for qid, row in rows.items():
-        if qid in trusted:
-            raise ValueError("Existing admitted item cannot be replaced")
+        predecessor = row.get("prior_item_digest")
+        if qid in trusted and predecessor != fingerprint(previous[qid]):
+            raise ValueError("Existing admission requires review of the exact prior version")
         if not row["guideline"]:
+            if predecessor:
+                raise ValueError("The independently checked prior item could not be projected")
             continue
         if not _candidate(tasks[qid][1]["allocation"], proposed.get(qid), validation, qid):
             row["issues"].extend(sorted({issue["category"] for issue in validation["issues"]
                                         if issue["level"] == "red" and issue.get("affected_id") in {qid, previous[qid]["item_id"]}}
                                        or {"canonical_projection_not_admitted"}))
+            if predecessor:
+                raise ValueError("The independently checked prior item did not pass canonical validation")
             continue
         before, after = previous[qid], proposed[qid]
         if (before["item_id"] != after["item_id"] or before["marks"]["observed"] != after["marks"]["observed"]):
@@ -141,6 +149,8 @@ def consolidate(reference, candidate, validation, tasks, trusted, rows, decision
         before.clear()
         before.update(after)
         accepted.add(qid)
+        if predecessor:
+            reviewed_baseline.add(qid)
 
     def retotal(item):
         qid, marks = item["number"], item["marks"]
@@ -169,7 +179,7 @@ def consolidate(reference, candidate, validation, tasks, trusted, rows, decision
     if computed != sum(tasks[qid][1]["allocation"] for qid in accepted):
         raise ValueError("Consolidated verified marks do not reconcile")
     pending = [qid for qid in tasks if qid not in accepted]
-    if any(previous[qid] != _items(reference)[qid] for qid in trusted):
+    if any(previous[qid] != _items(reference)[qid] for qid in trusted - reviewed_baseline):
         raise ValueError("A previously admitted item changed")
 
     assets = {a["asset_id"]: a for a in final["source"]["assets"]}
@@ -179,16 +189,43 @@ def consolidate(reference, candidate, validation, tasks, trusted, rows, decision
             raise ValueError("Figure identity changed during projection")
         if not incumbent or asset.get("owner_question_id") in accepted - trusted:
             assets[asset["asset_id"]] = asset
+    for qid, asset in context_figures:
+        if asset["asset_id"] in assets or not previous[qid]["children"]:
+            raise ValueError("Verified shared figure has no unique parent context")
+        assets[asset["asset_id"]] = asset
+        previous[qid]["context_blocks"] = [{"block_id": previous[qid]["item_id"] + "_shared_figure",
+            "type": "figure", "figure": asset, "semantic_role": "supporting_figure",
+            "source_refs": [{"file_id": "source_1", "page": asset["source_page"]}]}]
     final["source"]["assets"] = list(assets.values())
     final["totals"].update(computed=computed, status="mismatch" if pending else "match")
     final["exceptions"] = [_exception_record({
         "level": "amber", "category": "source_decision_pending" if qid in decisions else "conversion_evidence_pending",
         "affected_id": qid, "message": decisions.get(qid, "Conversion evidence requires further verification."),
     }) for qid in pending]
-    final["audit"]["private_review_draft"] = {"pending_questions": pending}
+    final["audit"]["private_review_draft"] = {"pending_questions": pending, "source_rechecked_items": sorted(reviewed_baseline)}
     checked = validate_canonical(final)
     final["status"] = "render_ready" if not pending and checked["passed"] else "needs_review"
     return final, checked, accepted, pending, totals
+
+
+def _shared_figures(reviews, visual):
+    for qid, review in reviews.items():
+        (source,) = [asset for asset in visual["assets"] if asset.get("question_refs") == [qid]
+                     and asset["sha256"] == review["crop_sha256"] and asset["page"] == review["page"]]
+        bounds, box = source["render_bbox"], review["figure_bbox"]
+        if not (bounds[0] <= box[0] < box[2] <= bounds[2] and bounds[1] <= box[1] < box[3] <= bounds[3]):
+            raise ValueError("The reviewed shared figure is outside its source occurrence")
+        proof = fingerprint(["verified-shared-source-figure", qid, review])
+        yield qid, {
+            "asset_id": "source_figure_" + proof[:20], "sha256": source["sha256"],
+            "source_file_id": "source_1", "storage_path": source["path"],
+            "size_bytes": source["size_bytes"], "mime_type": source["mime_type"],
+            "pixel_width": source["pixel_width"], "pixel_height": source["pixel_height"],
+            "media_class": "substantive_figure", "source_page": source["page"],
+            "owner_question_id": qid, "source_question_id": qid, "preservation_method": "source_crop",
+            "page_bbox": source["page_bbox"], "crop_bounds": bounds, "owned_bbox": bounds,
+            "evidence_bbox_union": box, "spatial_visual_group_id": proof[:20], "visual_evidence_ids": [proof],
+        }
 
 
 def run(db, trial, job, source, ingestion, normalized, structure, visual, crops, progress, *, mode):
@@ -223,7 +260,8 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     review = _private_env("MEMO_PHASE109_SOURCE_REVIEW")
     rows = _source_review(review, tasks, trial.source_sha256)
     decisions = review["decisions"]
-    if (set(rows) & set(decisions) or (rows.keys() | decisions.keys()) & trusted
+    if (set(rows) & set(decisions) or decisions.keys() & trusted
+            or {qid for qid, row in rows.items() if row.get("prior_item_digest")} != rows.keys() & trusted
             or decisions.keys() - tasks.keys()):
         raise ValueError("Reviewed items or decisions overlap admitted source")
     if mode == "convert_batch":
@@ -333,7 +371,10 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     semantic = interpret_semantics({**structure, "questions": list(projections.values())}, classifier=_offline_semantic)
     progress("phase109_candidate_validation")
     candidate, validation, _ = build_canonical_memo(job, ingestion, normalized, experimental, semantic, source)
-    memo, checked, accepted, pending, totals = consolidate(reference, candidate, validation, tasks, trusted, rows, decisions)
+    memo, checked, accepted, pending, totals = consolidate(
+        reference, candidate, validation, tasks, trusted, rows, decisions,
+        _shared_figures(review.get("context_figures", {}), visual),
+    )
     remaining = {qid: rows.get(qid, {}).get("issues") or ["decision_pending" if qid in decisions else "not_yet_recovered"] for qid in pending}
     report = {"verified_item_count": len(accepted), "verified_marks": memo["totals"]["computed"],
               "verified_subtotals": totals, "admitted": [qid for qid in tasks if qid in accepted],
