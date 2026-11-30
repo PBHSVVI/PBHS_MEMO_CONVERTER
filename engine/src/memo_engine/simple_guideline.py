@@ -189,6 +189,19 @@ def compile_guideline(draft, packet):
     return ({**draft, "routes": routes} if not issues else None), sorted(issues)
 
 
+def verification_candidate(draft, review, packet):
+    """Use the source draft as the verification target if a revision breaks exact arithmetic."""
+    guideline, issues = compile_guideline(review["revision"] or draft, packet)
+    if review["revision"] is not None and "mathematical_contradiction" in issues:
+        primary, invalid = compile_guideline(draft, packet)
+        if not invalid and any(
+            check["passed"] for route in primary["routes"]
+            for check in check_numeric_assignments([line["latex"] or "" for line in route["lines"]])
+        ):
+            return primary, [], True
+    return guideline, issues, False
+
+
 def evaluate(draft, moderate, verify, packet):
     # The moderator reads the draft and source before any technical admission check.
     review = moderate(draft)
@@ -197,8 +210,7 @@ def evaluate(draft, moderate, verify, packet):
         return {**result, "issues": [review["decision"]]}
     if (review["decision"] == "corrected") != (review["revision"] is not None):
         return {**result, "issues": ["moderation_revision_missing_or_unexpected"]}
-    proposed = review["revision"] or draft
-    guideline, issues = compile_guideline(proposed, packet)
+    guideline, issues, retained_primary = verification_candidate(draft, review, packet)
     if issues:
         return {**result, "issues": issues}
     if review["revision"] is not None:
@@ -206,7 +218,9 @@ def evaluate(draft, moderate, verify, packet):
         def content(d):
             return (d["source_notes"], [[(line["latex"] or _notation_key(line["text"]), line["awards"])
                                          for line in route["lines"]] for route in d["routes"]])
-        if not primary or content(primary) != content(guideline):
+        if retained_primary or not primary or content(primary) != content(guideline):
+            if retained_primary:
+                result["retained_primary"] = "revision_contradicts_calculated_result"
             verdict = verify(guideline)
             if verdict is None:
                 return {**result, "issues": ["moderated_revision_waiting_for_independent_verification"]}

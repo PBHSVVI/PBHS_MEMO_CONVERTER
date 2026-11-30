@@ -46,6 +46,27 @@ def test_continued_equality_is_one_method_but_explicit_alternative_is_not_joined
     assert compile_guideline(authored, PACKET)[1] == ["route_marks_differ_from_print"]
 
 
+def test_numerically_wrong_revision_keeps_correct_primary_for_independent_check():
+    original = guideline()
+    first, second = original["routes"][0]["lines"][0]["awards"]
+    original["routes"][0]["lines"] = [
+        {"text": "A=500(1.04)^3", "latex": "A=500(1.04)^3", "awards": [first]},
+        {"text": "A=562.43", "latex": "A=562.43", "awards": [second]},
+    ]
+    bad = copy.deepcopy(original)
+    bad["routes"][0]["lines"][1].update(text="A=565.00", latex="A=565.00")
+    withheld = evaluate(original, lambda _: review(bad), lambda _: None, PACKET)
+    assert withheld["guideline"] is None
+    assert withheld["retained_primary"] == "revision_contradicts_calculated_result"
+
+    def verify(target):
+        assert target["routes"][0]["lines"][1]["latex"] == "A=562.43"
+        return review()
+
+    result = evaluate(original, lambda _: review(bad), verify, PACKET)
+    assert result["guideline"] is not None and not result["issues"]
+
+
 @pytest.mark.parametrize(("source", "expected"), [
     (r"3<-x\le7\quad\Rightarrow\quad-7\le x<-3", r"3<-x\leq7 \Rightarrow -7\leq x<-3"),
     (r"\therefore\quad12+2x=3x+14", r"\therefore 12+2x=3x+14"),

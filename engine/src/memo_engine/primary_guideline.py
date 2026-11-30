@@ -143,7 +143,7 @@ def _occurrence(text, target, number):
     return locations[number - 1].span()
 
 
-def source_packet(question, structure, normalized, visual, crop):
+def source_packet(question, structure, normalized, visual, crop, *, all_preceding=False):
     qid = str(question["question_id"])
     page, ref = question["source_page"], question.get("source_region_asset")
     assets = [asset for asset in visual["assets"] if asset["path"] == ref and asset["page"] == page]
@@ -172,7 +172,7 @@ def source_packet(question, structure, normalized, visual, crop):
              "earlier_working_hints": [(row.get("transcription") or "")[:240] for row in owned_readings(
                  str(item["question_id"]), item.get("source_region_asset"))
                  if row["kind"] in {"answer_working", "answer", "diagram_entry"}][:4]}
-            for item in preceding[-4:]
+            for item in (preceding if all_preceding else preceding[-4:])
         ],
         "recognition_hints": [
             {"kind": row["kind"], "text": (row.get("transcription") or "")[:500]}

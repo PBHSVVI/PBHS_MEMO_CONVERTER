@@ -7,28 +7,28 @@ import hashlib
 import re
 import time
 from datetime import UTC, datetime
-from itertools import groupby
 
 from .ai_router import ProviderError
 from .luna_trial import LunaTrialFailure
 from .openai_adapter import OpenAIInterpreter
-from .openai_credit import BUCKET, PBHS_URL
+from .openai_credit import PBHS_URL
 from .primary_guideline import _arr, _obj, fingerprint, packed, source_packet
 from .rolling_credit import Phase107CreditRPC, RollingRequestLedger
 from .semantic import build_semantic_plan
-from .simple_guideline import AUTHOR, CHECKS, MODERATOR, VERIFY, compile_guideline, evaluate, guideline_schema, project, review_schema
+from .simple_guideline import AUTHOR, CHECKS, MODERATOR, VERIFY, compile_guideline, evaluate, guideline_schema, project, review_schema, verification_candidate
 from .visual_evidence import spatial_visual_groups
 
 
-SOURCE_CONVERSION_VERSION = "source-memo-guidelines-v1"
-SOURCE_ADMISSION_ARTIFACT = "admission-v3"
+SOURCE_CONVERSION_VERSION = "source-memo-guidelines-v2"
+SOURCE_ADMISSION_ARTIFACT = "admission-v4"
 CONVERTER_ISSUE = "source_guideline_unverified"
 TEACHER_DECISION = "source_marking_clarification"
-MAX_GROUP_ITEMS = 12
-RECOVERY_GROUP = 6
+MAX_GROUP_ITEMS = 5
+COMPLEX_GROUP_ITEMS = 3
 RECOVERABLE_RESPONSE_ERRORS = {"OPENAI_INCOMPLETE", "OPENAI_SCHEMA_INVALID"}
 PRINTED_ANSWER_FIGURE = re.compile(
-    r"\bon (?:the |a )?number\s*line\b|\b(?:sketch|draw|plot)\b.{0,65}\b(?:graph|diagram|axes|curve|line)\b", re.I,
+    r"\bon (?:the |a )?number\s*line\b|\b(?:sketch|draw|plot)\b.{0,65}\b(?:graph|diagram|axes|curve|line)\b"
+    r"|\b(?:represent|show)\b.{0,65}\b(?:on|in) (?:the |a )?Venn diagram\b", re.I,
 )
 PRINTED_SHARED_FIGURE = re.compile(r"\b(?:sketched|plotted) below\b|\b(?:graph|diagram|figure)s? (?:shown )?below\b", re.I)
 COMMON = """Convert the teacher's existing mathematics, method, working, marking ticks,
@@ -65,16 +65,44 @@ def _figure_expected(question):
 
 
 def _group_questions(questions):
-    grouped = []
-    for _, family in groupby(questions, key=lambda q: str(q["question_id"]).split(".")[0]):
-        members = list(family)
-        for start in range(0, len(members), MAX_GROUP_ITEMS):
-            chunk = members[start:start + MAX_GROUP_ITEMS]
-            if grouped and len(grouped[-1]) + len(chunk) <= MAX_GROUP_ITEMS:
-                grouped[-1].extend(chunk)
-            else:
-                grouped.append(chunk)
+    grouped, group = [], []
+    limit = MAX_GROUP_ITEMS
+    for question in questions:
+        complexity = COMPLEX_GROUP_ITEMS if (
+            _figure_expected(question) or (question.get("printed_marks") or 0) >= 5
+            or re.search(r"(?im)^\s*(?:OR\b|alternative method\b)", question.get("source_preview") or "")
+        ) else MAX_GROUP_ITEMS
+        same_family = not group or str(group[-1]["question_id"]).split(".")[0] == str(question["question_id"]).split(".")[0]
+        if group and (not same_family or len(group) >= min(limit, complexity)):
+            grouped.append(group)
+            group, limit = [], MAX_GROUP_ITEMS
+        group.append(question)
+        limit = min(limit, complexity)
+    if group:
+        grouped.append(group)
     return grouped
+
+
+def _recovery_batches(requests):
+    """Attempt every unresolved item once, two or three at a time."""
+    batch = []
+    for qid, row in requests.items():
+        if len(batch) == COMPLEX_GROUP_ITEMS or (len(batch) == 2 and (
+                row["figure"] or any(requests[member]["figure"] for member in batch))):
+            yield batch
+            batch = []
+        batch.append(qid)
+    if batch:
+        yield batch
+
+
+def _partial_request(request):
+    try:
+        return request(), True
+    except ProviderError as error:
+        if error.code not in RECOVERABLE_RESPONSE_ERRORS:
+            raise
+        return getattr(error, "partial_source_results", {}), False
 
 
 def _admission_packet(qid, packets):
@@ -105,13 +133,31 @@ def _schemas(ids, parents=()):
     }
 
 
+def _verification_input(packets, contexts, revised, images):
+    """Send the changed items and their shared context only, with renumbered images."""
+    scoped, shared, selected = {}, [], []
+    for qid in revised:
+        if qid in packets:
+            packet = packets[qid]
+            selected.append(images[packet["image_number"] - 1])
+            scoped[qid] = {**packet, "image_number": len(selected)}
+    for row in contexts:
+        if not any(qid == parent or qid.startswith(parent + ".")
+                   for qid in revised for parent in row["context_for"]):
+            continue
+        selected.append(images[row["image_number"] - 1])
+        shared.append({**row, "image_number": len(selected)})
+    return scoped, shared, selected
+
+
 def _figure_decision(draft, review, verify):
     corrected = review["corrected_figure_bounds"]
     if corrected is None:
         return draft["figure_bounds"], review["figure_verified"]
     # The second independent check sees and approves these exact revised bounds.
     verdict = verify()
-    return corrected, verdict.get("review", {}).get("decision", "approved") == "approved" and verdict["figure_verified"]
+    return corrected, bool(verdict and verdict.get("review", {}).get("decision", "approved") == "approved"
+                           and verdict["figure_verified"])
 
 
 def _figure(asset, qid, bounds):
@@ -222,22 +268,22 @@ class SourceGuidelineConverter:
             if saved["identity"] != identity:
                 raise ValueError("Saved source interpretation does not match this request")
             if saved.get("response_error") in RECOVERABLE_RESPONSE_ERRORS:
-                raise ProviderError(saved["response_error"], "The saved source response was incomplete.")
+                error = ProviderError(saved["response_error"], "The saved source response was incomplete.")
+                error.partial_source_results = saved.get("partial_response", {})
+                raise error
             return saved["response"]
         try:
             response = self._ask(key=key, stage=stage, prompt=prompt, schema=schema, images=images, save=save)
         except ProviderError as error:
             if error.code in RECOVERABLE_RESPONSE_ERRORS:
-                save(checkpoint, {"identity": identity, "response_error": error.code})
+                save(checkpoint, {"identity": identity, "response_error": error.code,
+                                  "partial_response": getattr(error, "partial_source_results", {})})
             raise
         save(checkpoint, {"identity": identity, "response": response})
         return response
 
-    def _recover(self, requests, structure, source, load_crop, store_crop, load, save):
-        """One focused corrective draft and one independent check, with no recursive retries."""
-        selected = list(requests)[:MAX_GROUP_ITEMS]
-        if not selected:
-            return {}
+    def _recover_batch(self, requests, selected, number, structure, visual, source, load_crop, store_crop, load, save):
+        """One focused correction and one independent check per smaller group."""
         leaves = [qid for qid in selected if requests[qid]["packet"] is not None]
         parents = [qid for qid in selected if qid not in leaves]
         schemas = _schemas(leaves, parents)
@@ -250,25 +296,48 @@ class SourceGuidelineConverter:
                 store_crop(asset["path"], image)
             else:
                 image = load_crop(asset["path"])
+                if hashlib.sha256(image).hexdigest() != asset["sha256"]:
+                    raise ValueError("Recovery crop differs from its bound source")
             row["recovery_asset"] = asset
             packets[qid] = {"image_number": len(images) + 1, "packet": row["packet"],
                             "unresolved": row["outcome"], "context_only": qid in parents,
                             "owned_bounds": asset["owned_bbox"], "image_bounds": asset["render_bbox"]}
             images.append((image, asset["mime_type"]))
-        recovery_key = source_group_key(self.job_id, self.trial.source_sha256, RECOVERY_GROUP)
-        context = f"{COMMON}\nOriginal question crops; some include extra page context.\n{packed(packets)}"
-        solution = self._cached_request(recovery_key, "primary", f"{context}\n{AUTHOR}\n"
+        parent_ids = {str(q["question_id"]) for q in structure["questions"] if q.get("context_only")}
+        shared = []
+        for asset in visual["assets"]:
+            refs = asset.get("question_refs") or []
+            if len(refs) != 1 or len(images) >= 20:
+                continue
+            parent = str(refs[0])
+            if parent not in parent_ids or parent in packets or not any(q.startswith(parent + ".") for q in selected):
+                continue
+            image = load_crop(asset["path"])
+            if hashlib.sha256(image).hexdigest() != asset["sha256"]:
+                raise ValueError("Recovery context differs from its bound source")
+            images.append((image, asset["mime_type"]))
+            shared.append({"image_number": len(images), "context_for": parent})
+        recovery_key = source_group_key(self.job_id, self.trial.source_sha256, f"recovery-{number}")
+        context = (f"{COMMON}\nOriginal question crops; some include extra page context.\n{packed(packets)}"
+                   f"\nShared parent crops\n{packed(shared)}")
+        solution, complete = _partial_request(lambda: self._cached_request(recovery_key, "primary", f"{context}\n{AUTHOR}\n"
             "Resolve only the listed conversion defects. Return complete original working and a source-faithful scheme. "
             "Use the actual source to settle ambiguous characters when the calculation confirms the reading. "
             "A clearly incorrect source value must be raised for teacher confirmation. Unscored shared parents have only "
             "a figure field. Preserve their printed graphs, independent of marks. Return null only if there is no relevant figure.",
-            schemas["primary"], images, load, save)
-        checked = self._cached_request(recovery_key, "moderation", f"{context}\n{VERIFY}\n"
+            schemas["primary"], images, load, save))
+        if not complete:
+            # The existing ledger requires a readable primary receipt before
+            # moderation. The private checkpoint retains any complete members.
+            return {}
+        checked, _ = _partial_request(lambda: self._cached_request(recovery_key, "moderation", f"{context}\n{VERIFY}\n"
             "Check revised figure bounds against the whole supplied image, including labels and arrowheads. "
             "For unscored parents, assess only the shared figure.\n" + packed(solution),
-            schemas["verification"], images, load, save)
+            schemas["verification"], images, load, save))
         results = {}
         for qid, proposal in solution.items():
+            if qid not in checked:
+                continue
             row, verdict = requests[qid], checked[qid]
             bounds = proposal["figure_bounds"]
             if not verdict["figure_verified"] or (row["figure"] and bounds is None):
@@ -298,11 +367,17 @@ class SourceGuidelineConverter:
                     continue
         return results
 
+    def _recover(self, requests, structure, visual, source, load_crop, store_crop, load, save):
+        results = {}
+        for number, selected in enumerate(_recovery_batches(requests), 1):
+            results.update(self._recover_batch(requests, selected, number, structure, visual, source, load_crop, store_crop, load, save))
+        return results
+
     def convert(self, structure, normalized, visual, *, load_crop, load, save, source, store_crop):
         scored = [q for q in structure["questions"] if not q.get("context_only") and q.get("printed_marks")]
         groups = _group_questions(scored)
-        if not 1 <= len(groups) < 5:
-            raise LunaTrialFailure("LUNA_SOURCE_SCOPE_UNSUPPORTED", "The source needs a different approved conversion scope.")
+        if not groups:
+            raise LunaTrialFailure("LUNA_SOURCE_SCOPE_UNSUPPORTED", "The source has no scored items.")
         result = copy.deepcopy(structure)
         projected, records, recovery = {}, {}, {}
         parent_questions = {str(q["question_id"]): q for q in structure["questions"] if q.get("context_only")}
@@ -313,9 +388,14 @@ class SourceGuidelineConverter:
             for q in group:
                 ref, qid = q["source_region_asset"], str(q["question_id"])
                 image = load_crop(ref)
-                packet, _, asset = source_packet(q, structure, normalized, visual, image)
+                packet, _, asset = source_packet(q, structure, normalized, visual, image, all_preceding=True)
                 question_assets[qid] = asset
                 packet.pop("recognition_hints")
+                for earlier in packet["prior_family_context"]:
+                    prior = records.get(str(earlier["question"]), {})
+                    if prior.get("admitted"):
+                        earlier["verified_working"] = [[line["latex"] or line["text"] for line in route["lines"]]
+                                                       for route in prior["guideline"]["routes"]]
                 packets[qid] = {**packet, "image_number": len(images)+1}
                 images.append((image, asset["mime_type"]))
             # Include exact shared parent crops alongside the focused answer fields.
@@ -345,51 +425,56 @@ class SourceGuidelineConverter:
             def checked(stage, instructions):
                 return self._cached_request(key, stage, instructions, schemas[stage], images, load, save)
 
-            original = checked("primary", original_prompt)
-            try:
-                moderation = checked("moderation", f"{prompt}\n{MODERATOR}\nFor unchanged items use a short explanation and "
+            original, primary_complete = _partial_request(lambda: checked("primary", original_prompt))
+            moderation, moderation_complete = {}, False
+            if primary_complete:
+                moderation, moderation_complete = _partial_request(lambda: checked("moderation", f"{prompt}\n{MODERATOR}\nFor unchanged items use a short explanation and "
                                      f"a null revision. Verify each tick and the exact original figure bounds independently. "
                                      f"If the original bounds crop the answer or include unrelated material, return "
                                      f"corrected_figure_bounds and set figure_verified to false. Otherwise leave "
-                                     f"corrected_figure_bounds null.\n{packed(original)}")
-            except ProviderError as error:
-                if error.code not in RECOVERABLE_RESPONSE_ERRORS:
-                    raise
-                for q in group:
-                    qid = str(q["question_id"])
-                    draft = original[qid]
-                    outcome = {"primary": draft["guideline"], "moderation": {"decision": "insufficient", "explanation": ""},
-                               "verification": None, "guideline": None, "issues": ["source_group_moderation_incomplete"]}
-                    packet, asset = _admission_packet(qid, packets), question_assets[qid]
-                    records[qid] = {**outcome, "source_sha256": packet["crop_sha256"], "admitted": False}
-                    recovery[qid] = {"question": q, "asset": asset, "packet": packet, "outcome": outcome,
-                                     "figure": draft["figure_bounds"] is not None or _figure_expected(q)}
-                for qid, asset in parent_assets.items():
-                    recovery[qid] = {"question": parent_questions[qid], "asset": asset, "packet": None,
-                                     "outcome": {"issues": ["source_context_figure_unverified"]},
-                                     "figure": original[qid]["figure_bounds"] is not None or _figure_expected(parent_questions[qid])}
-                continue
-            revised = {
-                qid: {"guideline": row.get("review", {}).get("revision") or original[qid].get("guideline"),
-                      "figure_bounds": (row["corrected_figure_bounds"] if row["corrected_figure_bounds"] is not None
-                                        else original[qid]["figure_bounds"])}
-                for qid, row in moderation.items() if row.get("review", {}).get("revision") or row["corrected_figure_bounds"] is not None
-            }
-            verified = None
+                                     f"corrected_figure_bounds null.\n{packed(original)}"))
+
+            # Only a readable moderation receipt authorizes optional verification.
+            revised, verified = {}, {}
+            if moderation_complete:
+                for qid, row in moderation.items():
+                    proposed = original[qid]
+                    corrected_bounds = row["corrected_figure_bounds"]
+                    if qid in parent_assets:
+                        if corrected_bounds is not None:
+                            revised[qid] = {"figure_bounds": corrected_bounds}
+                        continue
+                    packet = _admission_packet(qid, packets)
+                    initial = evaluate(proposed["guideline"], lambda _: row["review"], lambda _: None, packet)
+                    needs_math_check = "moderated_revision_waiting_for_independent_verification" in initial["issues"]
+                    if needs_math_check or (initial["guideline"] and corrected_bounds is not None):
+                        selected, _, _ = verification_candidate(proposed["guideline"], row["review"], packet)
+                        revised[qid] = {"guideline": selected, "figure_bounds": corrected_bounds or proposed["figure_bounds"]}
+            if revised:
+                scoped, shared, relevant = _verification_input(packets, contexts, revised, images)
+                verifier_schema = _schemas(scoped, [qid for qid in revised if qid in parent_assets])["verification"]
+                verification_prompt = (f"{COMMON}\n{VERIFY}\nQuestion crops\n{packed(scoped)}\nShared context\n{packed(shared)}"
+                                       f"\nCheck precisely these proposed guidelines or figure bounds.\n{packed(revised)}")
+                verified, _ = _partial_request(lambda: self._cached_request(
+                    key, "verification", verification_prompt, verifier_schema, relevant, load, save))
 
             def verify(qid):
-                nonlocal verified
-                if verified is None:
-                    verified = checked("verification", f"{prompt}\n{VERIFY}\nFor each revision check whether the exact "
-                                       f"figure bounds enclose the complete answer figure and exclude unrelated material. "
-                                       f"Assess the supplied revisions.\n{packed(revised)}")
-                return verified[qid]
+                return verified.get(qid)
 
             for q in group:
                 qid = str(q["question_id"])
                 asset, packet = question_assets[qid], _admission_packet(qid, packets)
-                draft, review = original[qid], moderation[qid]
-                outcome = evaluate(draft["guideline"], lambda _: review["review"], lambda _: verify(qid)["review"], packet)
+                draft = original.get(qid, {"guideline": {"decision": "insufficient", "explanation": "", "routes": []},
+                                           "figure_bounds": None})
+                review = moderation.get(qid, {"review": {"decision": "insufficient", "explanation": ""},
+                                               "corrected_figure_bounds": None})
+                if qid in moderation:
+                    outcome = evaluate(draft["guideline"], lambda _: review["review"],
+                                       lambda _: (verify(qid) or {}).get("review"), packet)
+                else:
+                    issue = "source_group_moderation_incomplete" if primary_complete else "source_group_primary_incomplete"
+                    outcome = {"primary": draft["guideline"], "moderation": review["review"],
+                               "verification": None, "guideline": None, "issues": [issue]}
                 if outcome["guideline"]:
                     bounds, figure_verified = _figure_decision(draft, review, lambda: verify(qid))
                     outcome["figure_bounds"] = bounds
@@ -408,7 +493,10 @@ class SourceGuidelineConverter:
                                      "figure": (_figure_expected(q) or draft["figure_bounds"] is not None
                                                 or review["corrected_figure_bounds"] is not None)}
             for qid, asset in parent_assets.items():
-                bounds, verified_figure = _figure_decision(original[qid], moderation[qid], lambda: verify(qid))
+                bounds = original.get(qid, {}).get("figure_bounds")
+                verified_figure = False
+                if qid in moderation:
+                    bounds, verified_figure = _figure_decision(original[qid], moderation[qid], lambda: verify(qid))
                 if verified_figure and (bounds is not None or not _figure_expected(parent_questions[qid])):
                     try:
                         projected[qid] = {**parent_questions[qid], "spatial_visual_groups": _figure(asset, qid, bounds)}
@@ -418,12 +506,7 @@ class SourceGuidelineConverter:
                 recovery[qid] = {"question": parent_questions[qid], "asset": asset, "packet": None,
                                  "outcome": {"issues": ["source_context_figure_unverified"]},
                                  "figure": bounds is not None or _figure_expected(parent_questions[qid])}
-        try:
-            recovered = self._recover(recovery, structure, source, load_crop, store_crop, load, save)
-        except ProviderError as error:
-            if error.code not in RECOVERABLE_RESPONSE_ERRORS:
-                raise
-            recovered = {}
+        recovered = self._recover(recovery, structure, visual, source, load_crop, store_crop, load, save)
         for qid, (candidate, outcome) in recovered.items():
             if candidate is not None:
                 projected[qid] = candidate

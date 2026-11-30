@@ -1,3 +1,7 @@
+import hashlib
+from copy import deepcopy
+from types import SimpleNamespace
+
 import pymupdf
 import pytest
 
@@ -6,16 +10,18 @@ from engine.src.memo_engine.canonical import _blocks_from_segments
 from engine.src.memo_engine.corrections import apply_confirmed_corrections
 from engine.src.memo_engine.luna_conversion import (
     CONVERTER_ISSUE, TEACHER_DECISION, SourceGuidelineConverter, _admission_packet, _exception, _expanded_source,
-    _figure_decision, _figure_expected, _group_questions, _schemas,
+    _figure_decision, _figure_expected, _group_questions, _recovery_batches, _schemas, _verification_input,
 )
 from engine.src.memo_engine.semantic import build_semantic_plan
+from engine.src.memo_engine.simple_guideline import CHECKS
+from engine.src.memo_engine.openai_adapter import _completed_group_members
 
 
 def test_source_groups_preserve_neighbouring_questions_and_split_only_large_families():
     source = [{"question_id": f"{major}.{item}"} for major, length in ((3, 4), (4, 4), (19, 14))
               for item in range(1, length + 1)]
     groups = _group_questions(source)
-    assert [len(group) for group in groups] == [8, 12, 2]
+    assert [len(group) for group in groups] == [4, 4, 5, 5, 4]
     assert [row for group in groups for row in group] == source
 
 
@@ -73,8 +79,90 @@ def test_shared_parent_figure_has_no_mark_scheme_and_expansion_excludes_adjacent
 def test_explicit_figure_requests_cannot_be_dropped_by_a_null_proposal():
     assert _figure_expected({"source_line": "Give your solution on a number line."})
     assert _figure_expected({"source_line": "Sketch the graph of f on the axes."})
+    assert _figure_expected({"source_line": "Represent the information on a Venn diagram."})
     assert _figure_expected({"context_only": True, "source_line": "The graphs shown below are used in the following items."})
     assert not _figure_expected({"source_line": "Calculate the gradient of the graph."})
+
+
+def test_complex_items_shrink_groups_and_recovery_covers_the_entire_document():
+    questions = [{"question_id": f"8.{index}", "printed_marks": 2} for index in range(1, 10)]
+    questions[2]["source_line"] = "Sketch the graph on the axes."
+    assert [len(group) for group in _group_questions(questions)] == [3, 5, 1]
+    requests = {f"9.{index}": {"figure": index % 4 == 0} for index in range(1, 20)}
+    batches = list(_recovery_batches(requests))
+    assert [qid for batch in batches for qid in batch] == list(requests)
+    assert all(len(batch) <= (2 if any(requests[q]["figure"] for q in batch) else 3) for batch in batches)
+
+
+def test_verification_only_gets_revised_items_and_relevant_shared_context():
+    packets = {"2.1": {"image_number": 1}, "2.2": {"image_number": 2}, "3.1": {"image_number": 3}}
+    contexts = [{"image_number": 4, "context_for": ["2"]}, {"image_number": 5, "context_for": ["3"]}]
+    scoped, context, images = _verification_input(packets, contexts, {"2.2": {}}, "abcde")
+    assert scoped == {"2.2": {"image_number": 1}}
+    assert context == [{"image_number": 2, "context_for": ["2"]}]
+    assert images == ["b", "d"]
+
+
+def test_partial_group_parser_preserves_only_closed_schema_valid_members():
+    schema = {"properties": dict.fromkeys(("a", "b", "c"), {"type": "integer"})}
+    def read(text):
+        return _completed_group_members([{"type": "message", "content": [{"type": "output_text", "text": text}]}], schema)
+    assert read('{"a":1,"b":"invalid","c":') == {"a": 1}
+    assert read('{"a":1,"a":2,') == {}
+    assert read('{"a":12') == {}
+
+
+def test_partial_primary_moderation_and_verification_keep_processing(monkeypatch):
+    questions = [{"question_id": f"{family}.{index}", "printed_marks": 1,
+                  "source_region_asset": f"{family}.{index}.png"}
+                 for family in range(1, 5) for index in range(1, 3)]
+    assets = {q["question_id"]: {"page": 1, "path": q["source_region_asset"], "mime_type": "image/png",
+                                 "question_refs": [q["question_id"]]} for q in questions}
+    def packet(q, *_args, **_options):
+        qid = q["question_id"]
+        sha = hashlib.sha256(assets[qid]["path"].encode()).hexdigest()
+        return {"question": qid, "allocation": 1, "prior_family_context": [], "crop_sha256": sha,
+                "recognition_hints": []}, {}, assets[qid]
+    monkeypatch.setattr("engine.src.memo_engine.luna_conversion.source_packet", packet)
+    monkeypatch.setattr("engine.src.memo_engine.luna_conversion._project_guideline", lambda question, *_: question)
+    award = {"code": "A", "criterion": "Value", "condition": "", "source_note": "", "from_questions": []}
+    draft = {"decision": "complete", "explanation": "", "source_notes": [], "routes": [
+        {"heading": "Method", "lines": [{"text": "x=2", "latex": "x=2", "awards": [award]}]}]}
+    changed = deepcopy(draft)
+    changed["routes"][0]["lines"][0]["awards"][0]["criterion"] = "Calculated value"
+    approved = {"decision": "approved", "explanation": "", **dict.fromkeys(CHECKS, True)}
+    converter = SourceGuidelineConverter.__new__(SourceGuidelineConverter)
+    converter.job_id, converter.trial, converter.examples = "isolated", SimpleNamespace(source_sha256="bound"), []
+    called, recovery = [], []
+
+    def request(*, stage, schema, **_kwargs):
+        ids = list(schema["properties"])
+        family = ids[0].split(".")[0]
+        called.append((family, stage))
+        if stage == "primary":
+            result = dict.fromkeys(ids, {"guideline": draft, "figure_bounds": None})
+        elif stage == "moderation":
+            report = {**approved, "revision": None} if family != "3" else {**approved, "decision": "corrected", "revision": changed}
+            result = dict.fromkeys(ids, {"review": report, "figure_verified": True, "corrected_figure_bounds": None})
+        else:
+            result = dict.fromkeys(ids, {"review": approved, "figure_verified": True})
+        if (family, stage) in {("1", "primary"), ("2", "moderation"), ("3", "verification")}:
+            err = ProviderError("OPENAI_INCOMPLETE", "Truncated")
+            err.partial_source_results = {ids[0]: result[ids[0]]}
+            raise err
+        return result
+
+    def pending(requests, *_args):
+        recovery.extend(requests)
+        return {}
+
+    converter._ask, converter._recover = request, pending
+    saved = {}
+    _, records = converter.convert({"questions": questions, "exceptions": []}, {}, {"assets": list(assets.values())},
+                                   load_crop=str.encode, load=saved.get, save=saved.__setitem__, source=b"", store_crop=None)
+    assert [q for q, row in records.items() if row["admitted"]] == ["2.1", "3.1", "4.1", "4.2"]
+    assert recovery == ["1.1", "1.2", "2.2", "3.2"]
+    assert records["1.1"]["primary"] == draft and ("1", "moderation") not in called
 
 
 def test_incomplete_moderation_does_not_reuse_its_reservation_on_revalidation():

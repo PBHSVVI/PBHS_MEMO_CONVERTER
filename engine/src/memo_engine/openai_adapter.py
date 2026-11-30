@@ -99,6 +99,58 @@ def primary_request_ceiling(stage: str, prompt: str, schema: dict[str, Any], cro
             + PRIMARY_OUTPUT_LIMITS[stage] * OUTPUT_RATE)
 
 
+def _source_group_limits(stage, allowed_input, images):
+    output = SOURCE_GROUP_MODERATION_LIMIT if stage == "moderation" else PRIMARY_OUTPUT_LIMITS[stage]
+    return allowed_input + sum(_image_token_ceiling(image) for image, _ in images), output
+
+
+def source_group_ceiling(stage, prompt, schema, images, *, extra_bytes=0):
+    allowed, output = _source_group_limits(stage, _input_ceiling(prompt, _transport_schema(schema), None) + extra_bytes, images)
+    return allowed * CACHE_WRITE_RATE + output * OUTPUT_RATE
+
+
+def _completed_group_members(messages, schema):
+    """Read only complete, schema-valid top-level items in a truncated JSON object."""
+    chunks = [part["text"] for message in messages if isinstance(message, dict) and message.get("type") == "message"
+              for part in (message.get("content") or []) if isinstance(part, dict)
+              and part.get("type") == "output_text" and isinstance(part.get("text"), str)]
+    text = "".join(chunks).strip()
+    if not text.startswith("{"):
+        return {}
+    def unique_members(pairs):
+        members = dict(pairs)
+        if len(members) != len(pairs):
+            raise ValueError("Duplicate JSON member")
+        return members
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique_members)
+    properties = schema.get("properties", {})
+    kept, seen = {}, set()
+    remaining = text[1:].lstrip()
+    while remaining:
+        try:
+            key, offset = decoder.raw_decode(remaining)
+            if not isinstance(key, str) or key not in properties or key in seen:
+                return {}
+            remaining = remaining[offset:].lstrip()
+            if not remaining.startswith(":"):
+                break
+            remaining = remaining[1:].lstrip()
+            value, offset = decoder.raw_decode(remaining)
+        except ValueError:
+            break
+        tail = remaining[offset:].lstrip()
+        if not tail or tail[0] not in ",}":
+            break
+        seen.add(key)
+        if Draft202012Validator(properties[key]).is_valid(value):
+            kept[key] = value
+        if tail[0] == "}":
+            break
+        remaining = tail[1:].lstrip()
+    return kept
+
+
 def _token_count(values: dict[str, Any], key: str) -> int | None:
     value = values.get(key)
     return value if type(value) is int and value >= 0 else None
@@ -199,14 +251,12 @@ class OpenAIInterpreter:
             schema_name, output_limit = "memo_complete_guideline", GUIDELINE_OUTPUT_LIMIT
         if stage in PRIMARY_OUTPUT_LIMITS:
             schema_name, output_limit = f"memo_{stage}_source_guideline", PRIMARY_OUTPUT_LIMITS[stage]
-        if source_images and stage == "moderation":
-            output_limit = SOURCE_GROUP_MODERATION_LIMIT
         transport_schema = _transport_schema(schema)
         input_ceiling = _input_ceiling(prompt, transport_schema, image)
         if source_images:
             if image is not None or stage not in PRIMARY_OUTPUT_LIMITS or len(source_images) > 20:
                 raise ProviderError("OPENAI_IMAGE_LIMIT", "The source group is outside the supported request envelope.")
-            input_ceiling += sum(_image_token_ceiling(data) for data, _ in source_images)
+            input_ceiling, output_limit = _source_group_limits(stage, input_ceiling, source_images)
         # Reserve every input token at the highest enabled write price. Output
         # limits include reasoning tokens, so these are reserved exactly once.
         reserved = input_ceiling * CACHE_WRITE_RATE + output_limit * OUTPUT_RATE
@@ -280,6 +330,8 @@ class OpenAIInterpreter:
             reason = (payload.get("incomplete_details") or {}).get("reason") if isinstance(payload.get("incomplete_details"), dict) else None
             error = ProviderError("OPENAI_CONTENT_REJECTED" if reason == "content_filter" else "OPENAI_INCOMPLETE",
                                   "OpenAI did not complete the structured interpretation.", category="content_request")
+            if source_images and contract_ok and reason == "max_output_tokens" and isinstance(payload.get("output"), list):
+                error.partial_source_results = _completed_group_members(payload["output"], schema)
         elif status != "completed":
             error = ProviderError("OPENAI_SERVICE_UNAVAILABLE", "OpenAI did not complete the request.")
         else:
