@@ -104,6 +104,11 @@ def _candidate(expected, item, validation, qid):
                   for issue in validation["issues"]))
 
 
+def _figures(item):
+    return {block["figure"]["asset_id"]: block for route in item["alternatives"]
+            for block in route["blocks"] if block["type"] == "figure"}
+
+
 def consolidate(reference, candidate, validation, tasks, trusted, rows, decisions):
     """Keep accepted leaves exact, replace only fully supported leaves, and add no unverified marks."""
     final = copy.deepcopy(reference)
@@ -123,8 +128,16 @@ def consolidate(reference, candidate, validation, tasks, trusted, rows, decision
         before, after = previous[qid], proposed[qid]
         if (before["item_id"] != after["item_id"] or before["marks"]["observed"] != after["marks"]["observed"]):
             raise ValueError("Projection changed the source identity or allocation")
+        after = copy.deepcopy(after)
+        # Some figures were verified in an earlier replay of this exact crop.
+        # Preserve them if the current text handoff has no corresponding block.
+        original_figures = _figures(before)
+        missing = original_figures.keys() - _figures(after).keys()
+        retained = [{**copy.deepcopy(block), "block_id": f"{after['item_id']}_retained_figure_{index}"}
+                    for index, (asset, block) in enumerate(original_figures.items()) if asset in missing]
+        after["alternatives"][0]["blocks"][0:0] = retained
         before.clear()
-        before.update(copy.deepcopy(after))
+        before.update(after)
         accepted.add(qid)
 
     def retotal(item):
@@ -135,12 +148,10 @@ def consolidate(reference, candidate, validation, tasks, trusted, rows, decision
                                "match" if marks["observed"] == marks["computed"] else "mismatch")
         elif qid in tasks and qid not in accepted:
             # The source and earlier working remain in the bound baseline. Keep only owned figures in the draft.
-            figures = [block for route in item["alternatives"] for block in route["blocks"] if block["type"] == "figure"]
-            unique = {block["figure"]["asset_id"]: block for block in figures}
             note = f"Pending source review. Printed allocation {marks['observed']}."
             item["alternatives"] = [{"alternative_id": item["item_id"] + "_pending", "label": "PRIMARY",
                 "blocks": [{"type": "note", "text": note, "block_id": item["item_id"] + "_draft_note",
-                            "source_refs": item["source_refs"]}, *unique.values()],
+                            "source_refs": item["source_refs"]}, *_figures(item).values()],
                 "marking_points": [], "marks_computed": 0, "source_refs": item["source_refs"]}]
             marks.update(computed=0, status="mismatch")
         return marks["computed"]
@@ -310,6 +321,9 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
     files = {"canonical.json": packed(memo), "validation.json": packed(checked), "source-review.json": packed(review),
              "item-evidence.json": packed(rows)}
     try:
+        draft_gaps = {"item_total_mismatch", "question_total_mismatch", "document_total_mismatch"} if pending else set()
+        if any(issue["level"] == "red" and issue["category"] not in draft_gaps for issue in checked["issues"]):
+            raise ValueError("An invariant outside the disclosed pending allocations failed")
         with tempfile.TemporaryDirectory() as root:
             by_digest = {row["sha256"]: row["data"] for row in crops}
             supplemental = {asset["asset_id"]: (by_digest[asset["sha256"]], asset["mime_type"])
