@@ -279,6 +279,7 @@ def _prepare_latex(latex: str) -> str:
         value.replace("−", "-")
         .replace("∪", r"\cup{}")
         .replace("∩", r"\cap{}")
+        .replace("ℝ", r"\mathbb{R}")
         .replace("∥", r"\parallel{}")
         .replace("∠", r"\angle{}")
         .replace("≅", r"\cong{}")

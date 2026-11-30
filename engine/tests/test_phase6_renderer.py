@@ -305,6 +305,21 @@ class Phase6RendererTests(unittest.TestCase):
     def test_mean_uses_a_native_overline(self) -> None:
         self.assertEqual(_prepare_latex(r"\bar{x}=35{,}9"), r"\overline{x}=35{,}9")
 
+    def test_real_number_set_after_membership_renders_natively(self) -> None:
+        canonical = _canonical()
+        block = canonical["questions"][0]["items"][0]["alternatives"][0]["blocks"][0]
+        expression = r"t\inℝ, t\neq 0"
+        block["math"].update(source_text=expression, canonical_latex=expression)
+        prepared = r"t\in\mathbb{R}, t\neq 0"
+        self.assertEqual(_all_math_variants(canonical), [prepared])
+        if shutil.which("pandoc"):
+            equation, = _pandoc_math_bank(canonical)[prepared]
+            self.assertTrue(any(
+                run.findtext(f"{{{M_NS}}}t") == "R"
+                and run.find(f".//{{{M_NS}}}scr[@{{{M_NS}}}val='double-struck']") is not None
+                for run in equation.findall(f"{{{M_NS}}}r")
+            ))
+
     def test_q7_2_trigonometric_parentheses_remain_native_math(self) -> None:
         cases = [
             (
