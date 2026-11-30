@@ -8,6 +8,8 @@ umask 077
 isolated() (
   unset SUPABASE_URL SUPABASE_SECRET_KEY OPENAI_API_KEY MEMO_LUNA_TRIAL_AUTHORIZATION
   unset MEMO_PHASE107_WORKER_TOKEN MEMO_PHASE1010_TEACHER_DECISIONS MEMO_PHASE108_GOLD_EXAMPLES
+  # Match the official Supabase Actions setup for this pinned CLI version.
+  export SUPABASE_INTERNAL_IMAGE_REGISTRY=ghcr.io
   npm exec --yes --package=supabase@2.98.0 -- supabase --yes --agent no --workdir "$work/project" "$@"
 )
 cleanup() {
