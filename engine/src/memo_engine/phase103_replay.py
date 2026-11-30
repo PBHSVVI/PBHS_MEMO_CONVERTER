@@ -476,6 +476,17 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
     progress("reconcile")
     ledger = reconcile_ledger(db)
+    cumulative_nusd = ledger["priced_nusd"]
+    worst_nusd = ledger["supervised_worst_case_nusd"]
+    if quality_financials:
+        cumulative_nusd = quality_financials["cumulative_priced_nusd"]
+        worst_nusd = quality_financials["worst_cumulative_nusd"]
+    elif prior_quality:
+        from .phase105_credit import EXTENSION_COUNT, REQUEST_CEILING_NUSD, extension_usage
+
+        extension = extension_usage(db)
+        cumulative_nusd += extension["priced_nusd"]
+        worst_nusd += EXTENSION_COUNT * REQUEST_CEILING_NUSD
     if db.get_job(job_id) != job or _count_corrections(db, job_id):
         raise ValueError("Live state changed during replay")
     observations = []
@@ -530,8 +541,8 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
                                     for e in canonical["exceptions"] for identifier in e["affected_ids"] or ["document"]}),
         "trial_active": trial.not_before <= datetime.now(UTC) <= trial.expires_at,
         "available_trial_slots": ledger["available_trial_slots"],
-        "priced_nusd": ledger["priced_nusd"],
-        "supervised_worst_case_nusd": ledger["supervised_worst_case_nusd"],
+        "priced_nusd": cumulative_nusd,
+        "supervised_worst_case_nusd": worst_nusd,
         "live_job_unchanged": True,
         **({
             "replay_seconds": round(time.monotonic() - started, 2),

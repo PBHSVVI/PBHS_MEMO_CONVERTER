@@ -100,18 +100,20 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
         spatial = steps & diagram_ids
         wrong_branch = steps - branch_steps.get(branch, set()) if len(branches) > 1 else set()
         duplicates = set()
+        referenced_units = 0
         for step in steps:
             key = branch, None if strict_spans else code, step
-            span = criterion.get("source_award_spans", {}).get(step, {}).get("range")
-            for previous_steps, previous_span in used.setdefault(key, []):
+            spans = [entry["range"] for entry in criterion.get("source_award_spans", {}).get(step, [])]
+            referenced_units += max(1, len(spans))
+            for previous_steps, previous_spans in used.setdefault(key, []):
                 # A preserved figure may anchor more than one award. Each
                 # award still needs distinct evidence. The editor can identify
                 # two disjoint source spans on the same observation.
-                distinct_spans = span and previous_span and (
-                    span[1] <= previous_span[0] or previous_span[1] <= span[0])
+                distinct_spans = spans and previous_spans and all(
+                    left[1] <= right[0] or right[1] <= left[0] for left in spans for right in previous_spans)
                 if not distinct_spans and (strict_spans or step not in figure_ids or steps == previous_steps):
                     duplicates.add(step)
-            used[key].append((steps, span))
+            used[key].append((steps, spans))
         if not steps or len(links) != len(steps) or invalid:
             reasons.add("invalid_solution_links")
         if outside:
@@ -128,7 +130,7 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
             reasons.add("invalid_mark_count")
         else:
             branch_totals[branch] += count
-            if strict_spans and criterion["category"] != "explicit" and count > len(steps):
+            if strict_spans and criterion["category"] != "explicit" and count > referenced_units:
                 reasons.add("grouped_awards_need_distinct_evidence")
         criteria.append({"criterion_id": identifier, "category": criterion.get("category"),
                          "alternative": branch, "solution_evidence_ids": sorted(steps),
@@ -370,6 +372,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         scheme = _scheme_diagnostic(question, selected, solution_ids, crop_ids=available_in_crop,
                                     diagram_ids=diagrams, figure_ids=spatial_ids - uncertain_diagram_ids)
         verified = not rejection_reasons and not scheme["reasons"]
+        admission_outcome = outcome
         if editor and not verified and not source_blocker and not question.get("content_override"):
             recovery = editor(draft, record, ref, audit_key)
             if recovery:
@@ -398,6 +401,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
                     selected_ids = {point["criterion_id"] for point in selected}
                     verified_source = True
                     revised, source_alternatives = revised_candidate, alternatives
+                    admission_outcome = proposal
                     question["visual_solution_segments"] = candidate["visual_solution_segments"]
                     summaries["editor_verified_questions"] += 1
                 else:
@@ -408,8 +412,9 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
                        if not diagnostic["unavailable_spatial_links"]]
         admitted = selected if verified else partial
         record["admission"] = {
-            "provider_decision": outcome.get("decision"), "checks": {check: checks.get(check) for check in CHECKS},
-            "ambiguities_resolved": outcome.get("ambiguities_resolved"), "selection_mode": selection_mode,
+            "provider_decision": admission_outcome.get("decision"),
+            "checks": {check: (admission_outcome.get("checks") or {}).get(check) for check in CHECKS},
+            "ambiguities_resolved": admission_outcome.get("ambiguities_resolved"), "selection_mode": selection_mode,
             "selected_ids": [{"id": key, "resolves_as_criterion": key in by_id,
                               "resolves_as_solution_evidence": key in solution_ids} for key in wanted],
             "explicit_points_preserved": already_accepted <= selected_ids,

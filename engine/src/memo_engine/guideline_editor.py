@@ -158,7 +158,7 @@ def bind_editor_result(draft: dict, outcome: dict, labels: dict, explicit: dict,
             break
     selected = [copy.deepcopy(point) for point in explicit.values()]
     for criterion in outcome["criteria"]:
-        links = []
+        links = {}
         spans = {}
         for link in criterion["links"]:
             obs = labels.get(link["observation"])
@@ -166,14 +166,26 @@ def bind_editor_result(draft: dict, outcome: dict, labels: dict, explicit: dict,
                 reasons.append("editor_invalid_evidence_link")
                 continue
             identifier = obs["evidence_id"]
-            links.append(identifier)
+            links.setdefault(identifier, False)
             if link["span"]:
                 span = source_span(obs.get("transcription") or "", link["span"])
                 if span is None:
                     reasons.append("editor_source_span_unverified")
                 else:
-                    spans[identifier] = {"quote": link["span"], "range": list(span)}
+                    spans.setdefault(identifier, {})[span] = link["span"]
+            else:
+                links[identifier] = True
+        distinct_spans = {}
+        for identifier, references in spans.items():
+            if links[identifier]:
+                continue
+            ordered = sorted(references)
+            # Multiple overlapping references for one award describe one
+            # evidence target. Do not use their multiplicity to admit marks.
+            if any(left[1] > right[0] for left, right in zip(ordered, ordered[1:])):
+                reasons.append("editor_award_source_spans_overlap")
+            distinct_spans[identifier] = [{"quote": references[span], "range": list(span)} for span in ordered]
         point = {key: criterion[key] for key in ("count", "code", "descriptor", "alternative")}
-        point.update(category="proposed", solution_evidence_ids=links, source_award_spans=spans)
+        point.update(category="proposed", solution_evidence_ids=list(links), source_award_spans=distinct_spans)
         selected.append({**point, "criterion_id": _id(point)})
     return selected, sorted(set(reasons))

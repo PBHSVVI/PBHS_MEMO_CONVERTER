@@ -35,6 +35,8 @@ def proposal():
     ("unverified", "editor_checks_incomplete"),
     ("source_issue", "editor_source_issue"),
     ("wrong_total", "branch_total_mismatch"),
+    ("grouped", None),
+    ("bad_grouped", "grouped_awards_need_distinct_evidence"),
 ])
 def test_complete_guideline_uses_existing_admission_gate(defect, reason):
     structure, normalized, visual = inputs()
@@ -54,6 +56,10 @@ def test_complete_guideline_uses_existing_admission_gate(defect, reason):
         outcome["decision"] = "source_issue"
     elif defect == "wrong_total":
         outcome["criteria"].pop()
+    elif defect in {"grouped", "bad_grouped"}:
+        first, second = outcome["criteria"]
+        links = first["links"] + (second["links"] if defect == "grouped" else first["links"])
+        outcome["criteria"] = [{**first, "count": 2, "links": links}]
 
     cached = verify_guideline(copy.deepcopy(structure), normalized, visual, load_crop=lambda _: CROP,
                               verifier=lambda *_: SimpleNamespace(value={
@@ -79,7 +85,7 @@ def test_complete_guideline_uses_existing_admission_gate(defect, reason):
         assert row["accepted"] and not structure["exceptions"]
         points = structure["questions"][0]["mark_points"]
         assert sum(point["count"] for point in points) == 2
-        assert [point["source_award_spans"]["e0"]["range"] for point in points] == [[0, 3], [3, 5]]
+        assert [span["range"] for point in points for span in point["source_award_spans"]["e0"]] == [[0, 3], [3, 5]]
 
 
 class LedgerStorage(InMemoryPrivateStorage):
