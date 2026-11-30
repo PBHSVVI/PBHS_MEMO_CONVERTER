@@ -55,7 +55,7 @@ def main(mode):
         return
     if mode == "browser-evidence":
         files = {file.name: file.read_bytes() for file in work.glob("browser-*.png")}
-        for path in ("browser-download.docx", "browser-download.pdf", "review.json"):
+        for path in ("browser-download.docx", "browser-download.pdf", "review.json", "browser-diagnostic.json"):
             if (work / path).is_file():
                 files[path] = (work / path).read_bytes()
         if files:

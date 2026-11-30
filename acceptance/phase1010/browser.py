@@ -82,10 +82,13 @@ def upload(page):
 
 def review(page):
     signin(page)
+    print("Browser signed in to reopen the isolated job")
     page.get_by_role("button", name=re.compile(r"^My papers")).click()
     page.get_by_role("tab", name=re.compile(r"^Form 3")).click()
-    page.get_by_role("button", name="Review", exact=True).first.click(timeout=20_000)
+    page.get_by_role("button", name="Review", exact=True).first.click(timeout=12_000)
+    print("Browser opened the isolated conversion")
     page.get_by_role("link", name="Review memo").click()
+    print("Browser followed the normal review link")
     page.locator("#review").wait_for()
     card = page.locator("#decisionCard")
     if not card.is_visible():
@@ -96,6 +99,7 @@ def review(page):
     page.screenshot(path=WORK / "browser-review-desktop.png", animations="disabled", full_page=True)
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path=WORK / "browser-review-mobile.png", animations="disabled", full_page=True)
+    print("Browser displayed the source review queue on desktop and mobile")
     authorized = json.loads(base64.b64decode(os.environ["MEMO_PHASE1010_TEACHER_DECISIONS"], validate=True))
     recorded, interactions = [], {}
     for _ in range(max(12, queue_size * 2)):
@@ -106,6 +110,7 @@ def review(page):
             next_review = page.locator("#nextReview")
             if not next_review.is_enabled() or len(recorded) == len(authorized):
                 break
+            page.locator("#advancedReview summary").click()
             next_review.click()
             page.wait_for_function("old => document.querySelector('#decisionCard h3')?.textContent !== old", arg=title)
             continue
@@ -169,6 +174,7 @@ def review(page):
         if not event.value.ok:
             raise ValueError("Browser recheck request was rejected")
         (WORK / "resume-ready").touch()
+        print("Browser requested one recheck of the confirmed changes")
 
 
 def download(page):
@@ -189,7 +195,18 @@ if __name__ == "__main__":
             browser = playwright.chromium.launch(channel="chrome")
             context = browser.new_context(viewport={"width": 1360, "height": 920}, accept_downloads=True)
             setup_review(context)
-            {"upload": upload, "review": review, "download": download}[sys.argv[1]](context.new_page())
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                {"upload": upload, "review": review, "download": download}[sys.argv[1]](page)
+            except Exception as error:
+                (WORK / "browser-diagnostic.json").write_text(
+                    json.dumps({"error": str(error), "page_errors": errors, "url": page.url}),
+                    encoding="utf-8",
+                )
+                page.screenshot(path=WORK / f"browser-{sys.argv[1]}-failure.png", animations="disabled")
+                raise
     except Exception as error:
         print(f"Isolated browser {sys.argv[1]} stopped ({type(error).__name__})")
         raise SystemExit(1) from None

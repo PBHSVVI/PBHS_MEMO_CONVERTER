@@ -185,7 +185,7 @@ def test_numbering_showback_and_edit_are_plain_teacher_language():
 
 def test_content_and_numbering_validation_remain_separate():
     page = PAGE.read_text(encoding="utf-8")
-    assert "if(!questionText&&!solutionLines.length&&!markingText)" in page
+    assert "if(!questionText&&!solutionLines.length&&!markingText&&!figureSelection)" in page
     assert "Enter the wording, working, or marking scheme you want to change." in page
     numbering = page.split("async function submitNumbering()", 1)[1].split(
         "function parseStructuredMarking", 1

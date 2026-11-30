@@ -50,6 +50,11 @@ case "${1:-initial}" in
       python -m acceptance.phase1010.browser download || echo 'Browser download verification did not finish.'
     fi
     python -m acceptance.phase1010.execute browser-evidence
+    if [[ -n "${MEMO_PHASE1013_REPLAY_RUN:-}" ]] &&
+       [[ ! -f "$work/browser-download.docx" || ! -f "$work/browser-download.pdf" ]]; then
+      echo 'The saved browser rehearsal did not download both files.'
+      exit 1
+    fi
     exit 0 ;;
 esac
 
