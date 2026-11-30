@@ -58,7 +58,8 @@ def _math(block: dict) -> str:
 def _wrap_as_prose(block: dict, *, shared_context: bool = False) -> None:
     source = str((block.get("math") or {}).get("source_text") or "").strip()
     is_note = source.startswith("Note — ")
-    is_sentence = shared_context and re.match(r"^[A-Z][a-z]+(?:\s+[A-Za-z]{2,}){2,}\b", source)
+    is_sentence = (shared_context and re.match(r"^[A-Z][a-z]+\s", source)
+                   and len(re.findall(r"\b[a-z]{2,}\b", source[:80])) >= 4)
     if is_note or is_sentence:
         block.update(type="note" if is_note else "prose", text=source)
         block.pop("math", None)

@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 from docx import Document
 
 from engine.src.memo_engine.cli import fail_processing_job
+from engine.src.memo_engine.presentation import _wrap_as_prose
 from engine.src.memo_engine.renderer import (
     M_NS,
     RENDER_PROFILE,
@@ -36,6 +37,13 @@ def test_packed_working_breaks_between_equations_but_not_inside_coordinates_or_i
     latex = r"A(-4;0);x\in(-\infty;4];\frac{1}{2}=0{,}5"
     assert _separate_math_lines(latex) == [r"A(-4;0)", r"x\in(-\infty;4]", r"\frac{1}{2}=0{,}5"]
     assert _math_display_parts({"math": {"canonical_latex": latex}}).count(("text", "\n")) == 2
+
+
+def test_shared_sentence_with_inline_variable_names_wraps_as_prose():
+    source = "Two events A and B are independent. Use P(A) = 0,4."
+    display = {"type": "math", "math": {"source_text": source}}
+    _wrap_as_prose(display, shared_context=True)
+    assert display == {"type": "prose", "text": source}
 
 
 def _mark(mark_type: str = "answer", descriptor: str = "answer") -> dict:
