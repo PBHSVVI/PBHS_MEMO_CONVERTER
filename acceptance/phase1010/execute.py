@@ -109,7 +109,8 @@ def main(mode):
     if mode == "recheck":
         files["review.json"] = (work / "review.json").read_bytes()
     prefix = f"{original['user_id']}/{job_id}"
-    for name in ("canonical", "validation", "normalized", "structure", "visual/evidence", f"source-guidelines/{SOURCE_ADMISSION_ARTIFACT}"):
+    for name in ("canonical", "validation", "render_validation", "normalized", "structure",
+                 "visual/evidence", f"source-guidelines/{SOURCE_ADMISSION_ARTIFACT}"):
         try:
             data = db.download_object(BUCKET, f"{prefix}/internal/{name}.json")
         except RuntimeError:

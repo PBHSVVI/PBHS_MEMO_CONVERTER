@@ -81,7 +81,7 @@ def review(page):
             next_review = page.locator("#nextReview")
             if not next_review.is_enabled() or len(recorded) == len(authorized):
                 break
-            page.locator("#advancedReview summary").click()
+            page.locator("#advancedReview > summary").click()
             next_review.click()
             page.wait_for_function("old => document.querySelector('#decisionCard h3')?.textContent !== old", arg=title)
             continue

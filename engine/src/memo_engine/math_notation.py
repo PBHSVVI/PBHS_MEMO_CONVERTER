@@ -125,6 +125,9 @@ def normalize_teacher_math(value: str) -> tuple[str | None, str | None]:
     normalized, issue = normalize_visual_math(value)
     if issue or normalized is None:
         return normalized, issue
-    if re.search(r"(?<!\\)%|\$|\\(?![A-Za-z%])", normalized):
+    # Keep the native thin space in grouped numbers. Other punctuation escapes
+    # must still satisfy the existing teacher math safety gate.
+    escape_probe = re.sub(r"(?<=\d)\\,(?=\d)", "", normalized)
+    if re.search(r"(?<!\\)%|\$|\\(?![A-Za-z%])", escape_probe):
         return None, "TEACHER_MATH_ESCAPE_UNSUPPORTED"
     return normalized, None
