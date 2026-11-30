@@ -15,7 +15,7 @@ from uuid import UUID
 
 from .ai_router import ProviderError
 from .canonical import build_canonical_memo
-from .guideline_verification import verify_guideline
+from .guideline_verification import CHECKS, _with_repairs, verify_guideline
 from .http import SupabaseRest
 from .ingestion import ingest_bytes, validate_source_path
 from .luna_trial import AUTHORIZATION_ENV, BINDING_PATH, LunaTrial
@@ -117,8 +117,7 @@ def _render_private(db: SupabaseRest, prefix: str, canonical: dict, source: byte
             "native_math": validation["docx_preflight"].get("native_math_elements")}
 
 
-def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False) -> dict:
-    progress("authorisation")
+def _bound_job(db: SupabaseRest, trial: LunaTrial) -> dict:
     if db.base != PBHS_URL:
         raise ValueError("Unexpected storage project")
     binding = db.download_json(BUCKET, BINDING_PATH)
@@ -130,6 +129,54 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
     trial.require_source(db, job, job["source_sha256"], now=created)
     if job["status"] != "needs_review" or _count_corrections(db, job_id):
         raise ValueError("Replay requires the preserved uncorrected trial")
+    return job
+
+
+def inspect_comparison(db: SupabaseRest, trial: LunaTrial, comparison_run: str) -> dict:
+    job = _bound_job(db, trial)
+    if not re.fullmatch(r"\d{1,20}", comparison_run):
+        raise ValueError("Invalid comparison run")
+    prefix = f"{trial.owner_id}/phase103-comparisons/{comparison_run}"
+    canonical = db.download_json(BUCKET, f"{prefix}/canonical.json")
+    verification = db.download_json(BUCKET, f"{prefix}/verification-checkpoint.json")
+    if canonical["audit"]["job_id"] != job["id"]:
+        raise ValueError("Comparison belongs to another job")
+    if [file["sha256"] for file in canonical["source"]["files"]] != [trial.source_sha256]:
+        raise ValueError("Comparison belongs to another source")
+    outcomes = []
+    for row in verification["items"].values():
+        provider = row.get("verification") or {}
+        decision = provider.get("decision")
+        missing = [] if row.get("accepted") else [
+            check for check in CHECKS if (provider.get("checks") or {}).get(check) is not True
+        ]
+        repair = _with_repairs(row["draft"], provider) if decision == "repairable" and not row.get("repaired") else None
+        outcomes.append({
+            "question": row["question_id"], "decision": decision, "admitted": row["accepted"],
+            "failed_checks": missing,
+            "repaired": bool(row.get("repaired")),
+            "verifiable_repair_packet": repair is not None,
+            "printed_allocation": row["draft"]["printed_total"],
+            "new_criteria_count": len(provider.get("criteria") or []),
+        })
+    return {
+        "computed_total": canonical["totals"]["computed"],
+        "status": canonical["status"],
+        "decisions": dict(Counter(row["decision"] for row in outcomes)),
+        "questions": sorted(outcomes, key=lambda row: tuple(map(int, row["question"].split(".")))),
+        "exceptions_by_question": {
+            category: sorted({identifier for ex in canonical["exceptions"] if ex["category"] == category
+                              for identifier in ex["affected_ids"]})
+            for category in sorted({ex["category"] for ex in canonical["exceptions"]})
+        },
+        "additional_inference_calls": 0,
+    }
+
+
+def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False) -> dict:
+    progress("authorisation")
+    job = _bound_job(db, trial)
+    job_id = job["id"]
     source = db.download_object(BUCKET, validate_source_path(job))
     if hashlib.sha256(source).hexdigest() != trial.source_sha256:
         raise ValueError("Original source digest differs")
@@ -296,8 +343,8 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         "requested_by_stage": dict(started_counts),
         "request_plan": request_plan,
         "private_render": output,
-        "remaining_review": sorted({(e["category"], str(e.get("affected_id") or "document"))
-                                    for e in canonical["exceptions"]}),
+        "remaining_review": sorted({(e["category"], str(identifier))
+                                    for e in canonical["exceptions"] for identifier in e["affected_ids"] or ["document"]}),
         "trial_active": trial.not_before <= datetime.now(UTC) <= trial.expires_at,
         "available_trial_slots": ledger["available_trial_slots"],
         "priced_nusd": ledger["priced_nusd"],
@@ -316,7 +363,13 @@ def main() -> int:
 
     try:
         trial = LunaTrial.parse(os.environ.get(AUTHORIZATION_ENV, ""))
-        report = replay(SupabaseRest(), trial, progress, targeted=os.environ.get("PHASE103_MODE") == "targeted")
+        db = SupabaseRest()
+        mode = os.environ.get("PHASE103_MODE")
+        if mode == "checkpoint_audit":
+            progress("checkpoint_audit")
+            report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
+        else:
+            report = replay(db, trial, progress, targeted=mode == "targeted")
         progress("report", report)
         return 0
     except Exception as error:
