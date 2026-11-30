@@ -26,6 +26,8 @@ VISUAL_OUTPUT_LIMIT = 6250
 SEMANTIC_OUTPUT_LIMIT = 2048
 GUIDELINE_OUTPUT_LIMIT = 8192
 PRIMARY_OUTPUT_LIMITS = {"primary": 12_288, "moderation": 9_216, "verification": 8_192}
+# Grouped moderation can return complete replacement schemes for several items.
+SOURCE_GROUP_MODERATION_LIMIT = 16_384
 # Standard, ordinary-context USD per million tokens, expressed as nUSD per token.
 INPUT_RATE, CACHED_RATE, CACHE_WRITE_RATE, OUTPUT_RATE = 100, 10, 125, 500
 
@@ -197,6 +199,8 @@ class OpenAIInterpreter:
             schema_name, output_limit = "memo_complete_guideline", GUIDELINE_OUTPUT_LIMIT
         if stage in PRIMARY_OUTPUT_LIMITS:
             schema_name, output_limit = f"memo_{stage}_source_guideline", PRIMARY_OUTPUT_LIMITS[stage]
+        if source_images and stage == "moderation":
+            output_limit = SOURCE_GROUP_MODERATION_LIMIT
         transport_schema = _transport_schema(schema)
         input_ceiling = _input_ceiling(prompt, transport_schema, image)
         if source_images:

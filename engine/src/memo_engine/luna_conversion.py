@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import re
 import time
 from datetime import UTC, datetime
 from itertools import groupby
 
+from .ai_router import ProviderError
 from .luna_trial import LunaTrialFailure
 from .openai_adapter import OpenAIInterpreter
 from .openai_credit import BUCKET, PBHS_URL
@@ -24,6 +26,11 @@ CONVERTER_ISSUE = "source_guideline_unverified"
 TEACHER_DECISION = "source_marking_clarification"
 MAX_GROUP_ITEMS = 12
 RECOVERY_GROUP = 6
+RECOVERABLE_RESPONSE_ERRORS = {"OPENAI_INCOMPLETE", "OPENAI_SCHEMA_INVALID"}
+PRINTED_ANSWER_FIGURE = re.compile(
+    r"\bon (?:the |a )?number\s*line\b|\b(?:sketch|draw|plot)\b.{0,65}\b(?:graph|diagram|axes|curve|line)\b", re.I,
+)
+PRINTED_SHARED_FIGURE = re.compile(r"\b(?:sketched|plotted) below\b|\b(?:graph|diagram|figure)s? (?:shown )?below\b", re.I)
 COMMON = """Convert the teacher's existing mathematics, method, working, marking ticks,
 conditional awards and alternatives. Treat the images as the original evidence and OCR as a locator.
 Read the actual coloured annotations before naming an award. Keep an unlabelled tick on a factoring,
@@ -50,6 +57,11 @@ annotations that express mathematical working; exclude question text and unrelat
 
 def source_group_key(job, digest, number):
     return fingerprint([SOURCE_CONVERSION_VERSION, job, digest, number])
+
+
+def _figure_expected(question):
+    pattern = PRINTED_SHARED_FIGURE if question.get("context_only") else PRINTED_ANSWER_FIGURE
+    return bool(pattern.search(str(question.get("source_line") or "")))
 
 
 def _group_questions(questions):
@@ -209,8 +221,15 @@ class SourceGuidelineConverter:
         if saved:
             if saved["identity"] != identity:
                 raise ValueError("Saved source interpretation does not match this request")
+            if saved.get("response_error") in RECOVERABLE_RESPONSE_ERRORS:
+                raise ProviderError(saved["response_error"], "The saved source response was incomplete.")
             return saved["response"]
-        response = self._ask(key=key, stage=stage, prompt=prompt, schema=schema, images=images, save=save)
+        try:
+            response = self._ask(key=key, stage=stage, prompt=prompt, schema=schema, images=images, save=save)
+        except ProviderError as error:
+            if error.code in RECOVERABLE_RESPONSE_ERRORS:
+                save(checkpoint, {"identity": identity, "response_error": error.code})
+            raise
         save(checkpoint, {"identity": identity, "response": response})
         return response
 
@@ -327,10 +346,29 @@ class SourceGuidelineConverter:
                 return self._cached_request(key, stage, instructions, schemas[stage], images, load, save)
 
             original = checked("primary", original_prompt)
-            moderation = checked("moderation", f"{prompt}\n{MODERATOR}\nVerify each tick and the exact original figure "
-                                 f"bounds independently. If the original bounds crop the answer or include unrelated "
-                                 f"material, return corrected_figure_bounds and set figure_verified to false. "
-                                 f"Otherwise leave corrected_figure_bounds null.\n{packed(original)}")
+            try:
+                moderation = checked("moderation", f"{prompt}\n{MODERATOR}\nFor unchanged items use a short explanation and "
+                                     f"a null revision. Verify each tick and the exact original figure bounds independently. "
+                                     f"If the original bounds crop the answer or include unrelated material, return "
+                                     f"corrected_figure_bounds and set figure_verified to false. Otherwise leave "
+                                     f"corrected_figure_bounds null.\n{packed(original)}")
+            except ProviderError as error:
+                if error.code not in RECOVERABLE_RESPONSE_ERRORS:
+                    raise
+                for q in group:
+                    qid = str(q["question_id"])
+                    draft = original[qid]
+                    outcome = {"primary": draft["guideline"], "moderation": {"decision": "insufficient", "explanation": ""},
+                               "verification": None, "guideline": None, "issues": ["source_group_moderation_incomplete"]}
+                    packet, asset = _admission_packet(qid, packets), question_assets[qid]
+                    records[qid] = {**outcome, "source_sha256": packet["crop_sha256"], "admitted": False}
+                    recovery[qid] = {"question": q, "asset": asset, "packet": packet, "outcome": outcome,
+                                     "figure": draft["figure_bounds"] is not None or _figure_expected(q)}
+                for qid, asset in parent_assets.items():
+                    recovery[qid] = {"question": parent_questions[qid], "asset": asset, "packet": None,
+                                     "outcome": {"issues": ["source_context_figure_unverified"]},
+                                     "figure": original[qid]["figure_bounds"] is not None or _figure_expected(parent_questions[qid])}
+                continue
             revised = {
                 qid: {"guideline": row.get("review", {}).get("revision") or original[qid].get("guideline"),
                       "figure_bounds": (row["corrected_figure_bounds"] if row["corrected_figure_bounds"] is not None
@@ -355,7 +393,7 @@ class SourceGuidelineConverter:
                 if outcome["guideline"]:
                     bounds, figure_verified = _figure_decision(draft, review, lambda: verify(qid))
                     outcome["figure_bounds"] = bounds
-                    if not figure_verified:
+                    if not figure_verified or (bounds is None and _figure_expected(q)):
                         outcome["issues"].append("source_figure_unverified")
                 if outcome["guideline"] and not outcome["issues"]:
                     try:
@@ -367,18 +405,25 @@ class SourceGuidelineConverter:
                 records[qid] = {**outcome, "source_sha256": packet["crop_sha256"], "admitted": qid in projected}
                 if qid not in projected and _exception(q, asset, outcome)["category"] != TEACHER_DECISION:
                     recovery[qid] = {"question": q, "asset": asset, "packet": packet, "outcome": outcome,
-                                     "figure": any(value is not None for value in (draft["figure_bounds"], review["corrected_figure_bounds"]))}
+                                     "figure": (_figure_expected(q) or draft["figure_bounds"] is not None
+                                                or review["corrected_figure_bounds"] is not None)}
             for qid, asset in parent_assets.items():
                 bounds, verified_figure = _figure_decision(original[qid], moderation[qid], lambda: verify(qid))
-                if verified_figure:
+                if verified_figure and (bounds is not None or not _figure_expected(parent_questions[qid])):
                     try:
                         projected[qid] = {**parent_questions[qid], "spatial_visual_groups": _figure(asset, qid, bounds)}
                         continue
                     except ValueError:
                         pass
                 recovery[qid] = {"question": parent_questions[qid], "asset": asset, "packet": None,
-                                 "outcome": {"issues": ["source_context_figure_unverified"]}, "figure": bounds is not None}
-        recovered = self._recover(recovery, structure, source, load_crop, store_crop, load, save)
+                                 "outcome": {"issues": ["source_context_figure_unverified"]},
+                                 "figure": bounds is not None or _figure_expected(parent_questions[qid])}
+        try:
+            recovered = self._recover(recovery, structure, source, load_crop, store_crop, load, save)
+        except ProviderError as error:
+            if error.code not in RECOVERABLE_RESPONSE_ERRORS:
+                raise
+            recovered = {}
         for qid, (candidate, outcome) in recovered.items():
             if candidate is not None:
                 projected[qid] = candidate

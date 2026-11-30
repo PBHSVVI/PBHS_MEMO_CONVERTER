@@ -1,10 +1,12 @@
 import pymupdf
+import pytest
 
+from engine.src.memo_engine.ai_router import ProviderError
 from engine.src.memo_engine.canonical import _blocks_from_segments
 from engine.src.memo_engine.corrections import apply_confirmed_corrections
 from engine.src.memo_engine.luna_conversion import (
-    CONVERTER_ISSUE, TEACHER_DECISION, _admission_packet, _exception, _expanded_source, _figure_decision,
-    _group_questions, _schemas,
+    CONVERTER_ISSUE, TEACHER_DECISION, SourceGuidelineConverter, _admission_packet, _exception, _expanded_source,
+    _figure_decision, _figure_expected, _group_questions, _schemas,
 )
 from engine.src.memo_engine.semantic import build_semantic_plan
 
@@ -66,6 +68,29 @@ def test_shared_parent_figure_has_no_mark_scheme_and_expansion_excludes_adjacent
     assert expanded["render_bbox"] == [0, 54, 300, 336]
     assert expanded["owned_bbox"] == [0, 78, 300, 306]
     assert expanded["size_bytes"] == len(image) and image.startswith(b"\x89PNG")
+
+
+def test_explicit_figure_requests_cannot_be_dropped_by_a_null_proposal():
+    assert _figure_expected({"source_line": "Give your solution on a number line."})
+    assert _figure_expected({"source_line": "Sketch the graph of f on the axes."})
+    assert _figure_expected({"context_only": True, "source_line": "The graphs shown below are used in the following items."})
+    assert not _figure_expected({"source_line": "Calculate the gradient of the graph."})
+
+
+def test_incomplete_moderation_does_not_reuse_its_reservation_on_revalidation():
+    converter = SourceGuidelineConverter.__new__(SourceGuidelineConverter)
+    records, calls = {}, []
+
+    def incomplete(**kwargs):
+        calls.append(kwargs["stage"])
+        raise ProviderError("OPENAI_INCOMPLETE", "Response reached its output limit.")
+
+    converter._ask = incomplete
+    for _ in range(2):
+        with pytest.raises(ProviderError) as error:
+            converter._cached_request("group", "moderation", "Check", {}, (), records.get, records.__setitem__)
+        assert error.value.code == "OPENAI_INCOMPLETE"
+    assert calls == ["moderation"]
 
 
 def test_confirmed_source_scheme_replays_without_reclassifying_explicit_accuracy():
