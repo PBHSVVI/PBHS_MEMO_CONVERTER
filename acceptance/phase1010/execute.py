@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import io
 import json
 import os
+import re
 import sys
+import zipfile
 from pathlib import Path
 
 from acceptance.phase108.evidence import publish
@@ -25,6 +28,22 @@ def main(mode):
     if approved.base != PBHS_URL:
         raise ValueError("Invalid source and credit project")
     trial = LunaTrial.parse(os.environ[AUTHORIZATION_ENV])
+    if mode == "redeliver":
+        source_run = os.environ["MEMO_PHASE1010_ARCHIVE_RUN"]
+        if not re.fullmatch(r"[0-9]{6,20}", source_run):
+            raise ValueError("Invalid private run reference")
+        archived = f"{trial.owner_id}/phase108-comparisons/{source_run}/phase109-comparison.json"
+        envelope = approved.download_json(BUCKET, archived)
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(envelope["zip_base64"], validate=True))) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        state = json.loads(files["run-state.json"])
+        upload = json.loads(files["upload.json"])
+        if state["worker_exit_code"] == 0 or upload["job_id"] != os.environ["MEMO_PHASE1010_JOB"]:
+            raise ValueError("Redelivery is restricted to the failed private trial")
+        publish(approved, f"{trial.owner_id}/phase108-comparisons/{os.environ['GITHUB_RUN_ID']}",
+                "phase109-comparison.json", files)
+        print("Failed trial evidence delivered privately")
+        return
     work = Path(os.environ["MEMO_PHASE1010_WORK"])
     if mode == "source":
         original_job = _bound_job(approved, trial)
@@ -75,6 +94,8 @@ def main(mode):
     details = {"status": finish["status"], "stage": finish["stage"], "error_code": finish.get("error_code"),
                "before_credit": before, "after_credit": credit.balance(), "worker_exit_code": result}
     files = {"upload.json": (work / "upload.json").read_bytes(), "worker.log": log.read_bytes()}
+    if (work / "browser-upload.png").is_file():
+        files["browser-upload.png"] = (work / "browser-upload.png").read_bytes()
     if mode == "recheck":
         files["review.json"] = (work / "review.json").read_bytes()
     prefix = f"{original['user_id']}/{job_id}"
