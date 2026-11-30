@@ -783,6 +783,11 @@ def _descriptor(mark: dict[str, Any]) -> str:
         value = re.sub(r"(?i)^correct (answer|result)\s*[:,]\s*", r"\1 ", value)
         value = re.sub(r"(?i)^Identifies\s+", "Identify ", value)
         value = re.sub(r"(?i)^(?:states that|explains that)\s+", "", value)
+        value = re.sub(
+            r"(?i)\s*\((?:as shown in the teacher[’']s working|award for the correct (?:value|coefficient)"
+            r"(?: of [a-z])?)\.?\)\s*(?=\(CA\b|$)",
+            " ", value,
+        ).strip()
         value = value[:1].upper() + value[1:]
     if mark_type == "consistent_accuracy":
         # Model values are examples of the evaluated step. Preserve any
@@ -792,6 +797,17 @@ def _descriptor(mark: dict[str, Any]) -> str:
             value = f"Correct follow-through (model result {numeric[1].rstrip('.')})"
         if re.search(r"(?i)\(CA\s+from\b", value):
             value = re.sub(r"(?i)\s*\(valid follow-through\)(?=\s*\(CA\s+from\b)", "", value)
+            value = re.sub(r"(?i)\s*\(CA\)(?=\s*\(CA\s+from\b)", "", value)
+            if confirmed:
+                follow_through = re.fullmatch(
+                    r"(.+?), using \d+ students out of \d+\. "
+                    r"\(Allow the explicitly annotated CA for a valid result consequential on "
+                    r"the student[’']s (.+?) in [Qq]?(\d+(?:\.\d+)+)\.\) \(CA from \3\)",
+                    value, re.IGNORECASE,
+                )
+                if follow_through:
+                    instruction, evidence, dependency = follow_through.groups()
+                    value = f"{instruction} from the learner’s {evidence} (CA from {dependency})"
         elif "(CA)" not in value.upper():
             value = (value or "Answer") + " (CA)"
     return value or mark_type.replace("_", " ")

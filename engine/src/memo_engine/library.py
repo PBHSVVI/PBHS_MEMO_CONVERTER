@@ -7,6 +7,7 @@ from typing import Any
 SUBJECT_SCOPES = {
     "MATHEMATICS": "mathematics",
     "FS MATHEMATICS": "fs_mathematics",
+    "MATHEMATICAL LITERACY": "mathematical_literacy",
 }
 
 
@@ -31,12 +32,9 @@ def paper_library_summary(
     filing = job.get("filing_metadata") or {}
     has_filing = filing.get("schema_version") == "1.0"
     totals = canonical.get("totals") or {}
-    resolved_subject = (
-        "FS MATHEMATICS"
-        if filing.get("subject_scope") == "fs_mathematics"
-        else "MATHEMATICS"
-        if filing.get("subject_scope") == "mathematics"
-        else metadata.get("subject")
+    resolved_subject = next(
+        (label for label, scope in SUBJECT_SCOPES.items() if scope == filing.get("subject_scope")),
+        metadata.get("subject"),
     )
     filing_paper = filing.get("paper") or {}
     filing_number = filing.get("assessment_number") or {}

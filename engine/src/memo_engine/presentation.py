@@ -18,6 +18,12 @@ _SUBSTITUTION = re.compile(rf"^\s*({_VARIABLE})\s*=\s*({_SIGNED})\s*\(\s*({_SIGN
 _BARE_NUMBER = re.compile(rf"^{_SIGNED}$")
 _DECIMAL_DOT = re.compile(r"(?<![\d.,])(\d+)\.(\d+)(?![\d.,])")
 _WHOLE_FRACTION = re.compile(r"^(\d+|\([\d+ -]+\))\s*/\s*(\d+)$")
+_PRINTABLE_NOTE = re.compile(
+    r"^(?:(?:only\s+|do not\s+)?(?:award|accept|allow|deduct|withhold|reject|ignore)\b"
+    r"|(?:no (?:marks?|penalty)|any (?:valid|equivalent) (?:answer|method)|alternative method)\b"
+    r"|(?:if|when|provided|for)\b[^.!?]*\b(?:award|accept|allow|deduct|withhold|reject)\b)",
+    re.IGNORECASE,
+)
 
 
 def decimal_comma(latex: str) -> str:
@@ -178,9 +184,19 @@ def present_memo(canonical: dict) -> dict:
                 for block in item["context_blocks"]:
                     _wrap_as_prose(block, shared_context=True)
             for branch in item.get("alternatives", []):
+                if item.get("primary_source_proof"):
+                    branch["blocks"] = [block for block in branch.get("blocks", []) if not _audit_observation(block)]
                 _assemble_working(branch)
             visit(item.get("children", []))
 
     for question in memo.get("questions", []):
         visit(question.get("items", []))
     return memo
+
+
+def _audit_observation(block: dict) -> bool:
+    """The source interpreter's observation segments are evidence, not working."""
+    if block.get("source_content_role") != "visual_answer" or not block.get("visual_evidence_ids"):
+        return False
+    text = str(block.get("text") or (block.get("math") or {}).get("source_text") or "").strip()
+    return text.startswith("Note — ") and not _PRINTABLE_NOTE.match(text.removeprefix("Note — "))

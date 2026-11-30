@@ -35,13 +35,14 @@ export default {
 
     const { data: profile, error: profileError } = await ctx.supabaseAdmin
       .from("department_profiles")
-      .select("user_id,active,must_change_password")
+      .select("user_id,active,must_change_password,password_reset_after")
       .eq("user_id", identity.user.id)
       .maybeSingle();
     if (profileError) {
       return Response.json({ error: "profile_lookup_failed" }, { status: 502 });
     }
-    if (!profile?.active || profile.must_change_password !== true) {
+    const { data: status, error: statusError } = await ctx.supabase.rpc("pbhs_first_login_status");
+    if (statusError || status !== "password_change_required" || !profile?.active || profile.must_change_password !== true) {
       return Response.json({ error: "password_change_not_available" }, { status: 403 });
     }
 
@@ -68,7 +69,10 @@ export default {
     }
 
     const { data: completed, error: completionError } = await ctx.supabaseAdmin
-      .rpc("pbhs_complete_initial_password_change", { p_user_id: identity.user.id });
+      .rpc("pbhs_complete_initial_password_change", {
+        p_user_id: identity.user.id,
+        p_reset_after: profile.password_reset_after,
+      });
     if (completionError || completed !== true) {
       // Fail closed. The password has changed, but normal application access
       // remains blocked until the trusted completion step succeeds on retry.
