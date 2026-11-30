@@ -25,7 +25,7 @@ from .phase108_experiment import SCHEMAS, _items
 from .primary_guideline import fingerprint, packed, source_packet
 from .renderer import render_outputs
 from .rolling_credit import Phase107CreditRPC, historical_inventory
-from .semantic import interpret_semantics
+from .semantic import build_semantic_plan, interpret_semantics
 from .simple_guideline import AUTHOR, MAX_GUIDELINE_BYTES, MODERATOR, VERIFY, compile_guideline, evaluate, project
 
 
@@ -123,7 +123,9 @@ def consolidate(reference, candidate, validation, tasks, trusted, rows, decision
         if not row["guideline"]:
             continue
         if not _candidate(tasks[qid][1]["allocation"], proposed.get(qid), validation, qid):
-            row["issues"].append("canonical_projection_not_admitted")
+            row["issues"].extend(sorted({issue["category"] for issue in validation["issues"]
+                                        if issue["level"] == "red" and issue.get("affected_id") in {qid, previous[qid]["item_id"]}}
+                                       or {"canonical_projection_not_admitted"}))
             continue
         before, after = previous[qid], proposed[qid]
         if (before["item_id"] != after["item_id"] or before["marks"]["observed"] != after["marks"]["observed"]):
@@ -294,19 +296,35 @@ def run(db, trial, job, source, ingestion, normalized, structure, visual, crops,
             if (qid in rows or qid in trusted or qid in decisions or row["item_key"] != tasks[qid][5]
                     or row["crop_sha256"] != tasks[qid][1]["crop_sha256"]):
                 raise ValueError("Saved batch overlaps or differs from its original source binding")
-            rows[qid] = row
+            if not row["guideline"] and row["issues"] == ["empty_or_duplicate_award"] and row.get("moderation"):
+                checked = evaluate(row["primary"], lambda _: row["moderation"], lambda _: row.get("verification"), tasks[qid][1])
+                rows[qid] = {**row, **checked, "saved_admission_issues": row["issues"]}
+            else:
+                rows[qid] = row
     progress("phase109_projection")
     projections = {}
     for qid, row in rows.items():
         if row["guideline"]:
             question, packet, figures, *_ = tasks[qid]
             try:
-                projections[qid] = project(question, packet, row["guideline"], row, owned_figures=figures)
+                projection = project(question, packet, row["guideline"], row, owned_figures=figures)
             except ValueError:
                 row["guideline"] = None
                 row["issues"].append("owned_source_projection_rejected")
+                continue
+            _, unresolved = build_semantic_plan({"questions": [projection]})
+            if unresolved:
+                row["issues"].append("unresolved_mark_semantic")
+                row["unresolved_mark_codes"] = sorted({str(mark["source_shorthand"]) for mark in unresolved})
+                row["guideline_not_projected"] = row.pop("guideline")
+                row["guideline"] = None
+                continue
+            projections[qid] = projection
     experimental = {**structure, "questions": [projections.get(str(q["question_id"]), q) for q in structure["questions"]]}
-    semantic = interpret_semantics(experimental, classifier=_offline_semantic)
+    # Preserved and pending items come from the baseline. Only newly reviewed
+    # marks are semantically classified during this audit-only handoff.
+    semantic = interpret_semantics({**structure, "questions": list(projections.values())}, classifier=_offline_semantic)
+    progress("phase109_candidate_validation")
     candidate, validation, _ = build_canonical_memo(job, ingestion, normalized, experimental, semantic, source)
     memo, checked, accepted, pending, totals = consolidate(reference, candidate, validation, tasks, trusted, rows, decisions)
     remaining = {qid: rows.get(qid, {}).get("issues") or ["decision_pending" if qid in decisions else "not_yet_recovered"] for qid in pending}

@@ -15,6 +15,7 @@ from .primary_guideline import NULL_TEXT, TEXT, _arr, _enum, _obj, fingerprint
 
 VERSION = "readable-source-guideline-v1"
 MAX_GUIDELINE_BYTES = 20_000
+SUBSTITUTION_LABEL = _notation_key("substitution")
 CHECKS = ("working_correct", "source_method_preserved", "award_codes_and_total_correct",
           "distinct_awards_linked_to_working", "conditions_preserved", "alternatives_preserved")
 
@@ -92,6 +93,19 @@ def display_latex(value):
     return normalized if normalized and not error else None
 
 
+def _distinct_substitution_targets(lines):
+    """Distinguish identically worded ticks only when every function target is unique."""
+    by_code = {}
+    for line in lines:
+        latex = line["latex"] or ""
+        match = re.match(r"^\s*([a-zA-Z])\s*(?:\\left\s*)?\([^()]+\)\s*=", latex)
+        for award in line["awards"]:
+            if _notation_key(award["criterion"]) == SUBSTITUTION_LABEL:
+                by_code.setdefault(award["code"], []).append(match[1] if match else None)
+    return {code for code, targets in by_code.items()
+            if len(targets) > 1 and None not in targets and len(set(targets)) == len(targets)}
+
+
 def compile_guideline(draft, packet):
     """Derive evidence IDs and award rows from the teacher-readable line structure."""
     if not Draft202012Validator(guideline_schema()).is_valid(draft):
@@ -107,6 +121,7 @@ def compile_guideline(draft, packet):
         working = []
         awards = set()
         count = 0
+        separate_targets = _distinct_substitution_targets(route["lines"])
         for line in route["lines"]:
             latex = display_latex(line["latex"])
             if not line["text"].strip() and not latex:
@@ -118,6 +133,11 @@ def compile_guideline(draft, packet):
             line_awards = []
             for award in line["awards"]:
                 key = award["code"], _notation_key(award["criterion"])
+                if key[0] in separate_targets and key[1] == SUBSTITUTION_LABEL:
+                    # The anchored raw display was checked for a simple named function above.
+                    target = line["latex"].lstrip()[0]
+                    award = {**award, "criterion": f"substitution into {target}"}
+                    key = award["code"], _notation_key(award["criterion"])
                 if not key[1] or key in awards:
                     issues.add("empty_or_duplicate_award")
                 awards.add(key)

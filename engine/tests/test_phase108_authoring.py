@@ -114,3 +114,20 @@ def test_projection_preserves_the_owned_figure_and_keeps_advisory_notes_out_of_a
     assert projected["visual_solution_segments"][-1]["text"].startswith("Note — ")
     assert len(projected["mark_points"]) == 2
     assert figure["visual_evidence_ids"] == ["source"]
+
+
+def test_same_substitution_label_distinguishes_verified_different_functions_only():
+    authored = guideline()
+    substitution = {"code": "M", "criterion": "substitution", "condition": "",
+                    "from_questions": [], "source_note": "substitution tick"}
+    lines = [{"latex": latex, "text": "", "awards": [substitution.copy()]}
+             for latex in (r"f(3)=3^2=9", r"g(3)=2(3)=6")]
+    authored["routes"][0]["lines"] = lines
+    result, issues = compile_guideline(authored, PACKET)
+    assert not issues
+    assert [line["awards"][0]["criterion"] for line in result["routes"][0]["lines"]] == [
+        "substitution into f", "substitution into g",
+    ]
+    for latex in (r"f(3)=2(3)=6", r"2(3)=6"):
+        lines[1]["latex"] = latex
+        assert compile_guideline(authored, PACKET)[1] == ["empty_or_duplicate_award"]
