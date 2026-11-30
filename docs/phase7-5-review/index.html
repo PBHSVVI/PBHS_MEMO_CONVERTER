@@ -475,6 +475,7 @@ function isDescendantId(childId,parentId){
  return !!child&&!!parent&&child!==parent&&child.startsWith(parent+'.');
 }
 function normalizedQuestionId(value){const id=String(value??'').trim();return /^\d{1,2}(?:\.\d{1,2}){0,2}$/.test(id)?id:''}
+function parsedContentQuestionId(value){const id=String(value??'').trim();return /^\d{1,2}(?:\.\d{1,2}){0,3}$/.test(id)?id:''}
 function semanticCandidateTarget(value){const id=String(value??'').trim();return /^\d{1,2}(?:_\d{1,2}){0,2}__m\d+$/.test(id)?`semantic:${id}`:''}
 function reviewNumberingMembers(patch){
  if(patch?.operation==='rename_question_family')return patch.numbering_members||[];
@@ -1720,7 +1721,7 @@ function renderTeacherDecision(ex,structure,normalized){
 }
 async function renderChoices(ex){
  currentCorrection=null;$('#recoveryPanel').classList.add('hide');$('#proposalPanel').classList.add('hide');$('#choices').classList.remove('hide');$('#typedText').value='';$('#numberingCurrent').value=normalizedQuestionId(ex?.affected_id);$('#numberingCorrect').value='';$('#photoInput').value='';$('#fileInput').value='';
- $('#contentTarget').value=normalizedQuestionId(reviewQuestionId(ex));$('#contentQuestion').value='';$('#contentSolution').value='';$('#contentMarking').value='';
+ $('#contentTarget').value=parsedContentQuestionId(reviewQuestionId(ex));$('#contentQuestion').value='';$('#contentSolution').value='';$('#contentMarking').value='';
  $('#manualNumbering').classList.toggle('hide',!allowNumberingTool(ex));
  const grouped=ex.category==='question_allocation_pairing_ambiguous',semantic=ex.category==='ambiguous_mark_semantics',visualAssociation=ex.category==='visual_evidence_association_uncertain',visualMarkChange=ex.category==='visual_mark_change_review',visualReview=String(ex.category||'').startsWith('visual_evidence_'),applicationFailure=String(ex.category||'').startsWith('correction_'),ids=grouped?compositeQuestionIds(ex.affected_id):[];
  $('.toolLabel').classList.toggle('hide',grouped||semantic||visualAssociation||visualMarkChange||applicationFailure);$('#correctionTool').classList.toggle('hide',grouped||semantic||visualAssociation||visualMarkChange||applicationFailure);
@@ -1954,7 +1955,7 @@ async function submitContent(values=null,button=null){
  const markingText=String(values?.markingText??$('#contentMarking').value).trim();
  const sourceReview=currentException?.suggestions?.find(item=>item.clarification)?.clarification;
  const figureSelection=sourceReview?.figure_options?.length?sourceFigureSelection():null;
- if(!normalizedQuestionId(target))throw Error('Enter one valid question number, for example 11.2.1.');
+ if(!parsedContentQuestionId(target))throw Error('Enter one valid question number, for example 11.2.1.');
  if(sourceReview?.figure_options?.length&&!figureSelection)throw Error('Select the complete figure on the source image.');
  if(!questionText&&!solutionLines.length&&!markingText&&!figureSelection)throw Error('Enter the wording, working, or marking scheme you want to change.');
  const structure=await ensureStructure();
@@ -2002,7 +2003,8 @@ async function submitChildRepair(editor,visualMarkChangeResolution=null,button=n
  if(!editor){throw Error('This bounded item editor is unavailable for the current review.')}
  const target=String(editor.dataset.questionId||'').trim(),teacherInitiated=editor.dataset.teacherInitiated==='true';if(!teacherInitiated&&!boundedItemEditorAllowed(currentException,target)){throw Error('This review needs the dedicated correction editor shown above.')}
  const replacement=editor.querySelector('.childCorrectId').value.trim(),totalText=editor.querySelector('.childTotal').value.trim(),markingText=editor.querySelector('.childMarking').value.trim(),idPattern=/^\d{1,2}(?:\.\d{1,2}){0,2}$/;
- if(!idPattern.test(target)||!idPattern.test(replacement)){throw Error('Enter valid question numbers.')}
+ const existingParsedItem=teacherInitiated&&target===replacement&&questionOverride?.question_id===target&&parsedContentQuestionId(target);
+ if(!existingParsedItem&&(!idPattern.test(target)||!idPattern.test(replacement))){throw Error('Enter valid question numbers.')}
  const block=editor.dataset.sourceBlockIndex===''?null:Number(editor.dataset.sourceBlockIndex);
  const structure=await ensureStructure();
  const candidates=(structure.questions||[]).filter(q=>q.question_id===target&&(block===null||q.source_block_index===block));

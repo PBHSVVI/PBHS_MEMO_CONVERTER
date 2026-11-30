@@ -14,7 +14,7 @@ from .structure import (
     qtuple,
     source_line_hash,
 )
-from .phase7_5 import apply_phase7_5_patch
+from .phase7_5 import PARSED_CONTENT_QUESTION_ID_RE, apply_phase7_5_patch
 from .review_history import HISTORY_CATEGORY, HISTORY_OPERATION, SOURCE_DECISION, competing_pair, occurrence, saved_version
 from .visual_evidence import (
     VISUAL_REVIEW_THRESHOLD,
@@ -96,6 +96,7 @@ def effective_correction_history(
         domain = None
         if correction_id and (
             QUESTION_ID_RE.fullmatch(target)
+            or (operation == "replace_item_content" and PARSED_CONTENT_QUESTION_ID_RE.fullmatch(target))
             or operation == "resolve_question_allocation_pairing"
             or operation == "resolve_mark_semantic_conflict"
             or operation == "resolve_visual_evidence_association"

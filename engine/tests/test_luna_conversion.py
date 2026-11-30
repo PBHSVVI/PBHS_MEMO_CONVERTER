@@ -204,6 +204,33 @@ def test_confirmed_source_scheme_replays_without_reclassifying_explicit_accuracy
     assert len(build_semantic_plan(without_clarification)[1]) == 1
 
 
+def test_confirmed_mark_edit_targets_a_parsed_four_part_item_without_renumbering():
+    target = "8.6.11.2"
+    baseline = {"questions": [{"question_id": target, "path": [8, 6, 11, 2], "printed_marks": 1,
+                               "source_block_index": 15, "computed_shorthand_marks": 1}],
+                "exceptions": [], "summary": {}}
+    patch = {"category": "teacher_initiated_item_edit", "operation": "replace_item_content",
+             "affected_id": target, "target_id": target, "replacement_id": target, "source_block_index": 15,
+             "solution_lines": [], "printed_marks": 1, "expected_total": 1,
+             "mark_points": [{"count": 1, "code": "CA", "semantic": "consistent_accuracy",
+                              "descriptor": "CA from 8.6.11.1", "source": "1CA"}],
+             "reconciliation_scope": "teacher_initiated_item",
+             "reinterpretation_method": "structured_child_repair_editor"}
+
+    def replay(overrides):
+        correction = {"id": "confirmed-code", "confirmation_status": "confirmed", "proposed_patch": {**patch, **overrides}}
+        return apply_confirmed_corrections(baseline, {}, [correction])
+
+    corrected, applied, issues = replay({})
+    assert len(applied) == 1 and not issues
+    item, = corrected["questions"]
+    assert item["question_id"] == target and item["printed_marks"] == 1 and item["mark_points"][0]["code"] == "CA"
+    assert corrected["correction_overlay"]["history"][0]["domain"] == "item_content"
+    for overrides in ({"source_block_index": 16}, {"replacement_id": "8.6.11.3"}):
+        _, applied, issues = replay(overrides)
+        assert not applied and issues
+
+
 def test_confirmed_inline_math_remains_editable_without_promoting_prose():
     working = [r"y\neq\pm3", r"72\div8", "The first quantity is larger."]
     segments = [{"text": line, "content_role": "solution_working", "teacher_correction_id": "confirmed"}

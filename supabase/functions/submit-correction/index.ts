@@ -9,6 +9,7 @@ import { HISTORY_CATEGORY, HISTORY_OPERATION, buildHistoryResolution } from "../
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const KINDS = new Set(["suggestion", "typed", "photo", "upload"]);
 const QUESTION_ID_RE = /^\d{1,2}(?:\.\d{1,2}){0,2}$/;
+const PARSED_CONTENT_QUESTION_ID_RE = /^\d{1,2}(?:\.\d{1,2}){0,3}$/;
 const MARK_CODES = new Set(["M", "A", "CA", "F", "S", "R", "S/R", "SF", "AO"]);
 const SEMANTIC_RESOLUTION_CODES = new Set(["M", "A", "CA", "F", "S", "R", "S/R", "SF", "AO"]);
 const GENERAL_SEMANTIC_TO_CODE: Record<string, string> = {
@@ -1058,7 +1059,10 @@ export default {
         const question = selected.length === 1 ? selected[0] : undefined;
         const selectedSourceIndex = question?.source_block_index == null ? null : Number(question.source_block_index);
         const replacementConflict = replacementId !== targetId && questions.some((entry) => entry && typeof entry === "object" && entry !== question && String((entry as Record<string, unknown>).question_id ?? "") === replacementId);
-        if (!QUESTION_ID_RE.test(targetId) || !QUESTION_ID_RE.test(replacementId) || !withinScope(targetId) || !withinScope(replacementId) || (!teacherInitiated && directItemReview && targetId !== affectedId) || !question || replacementConflict || (suppliedSourceIndex !== null && (!Number.isInteger(suppliedSourceIndex) || suppliedSourceIndex < 0))) {
+        const existingParsedItem = teacherInitiated && targetId === replacementId &&
+          value.restore_source_state !== true && suppliedSourceIndex !== null &&
+          PARSED_CONTENT_QUESTION_ID_RE.test(targetId);
+        if ((!existingParsedItem && (!QUESTION_ID_RE.test(targetId) || !QUESTION_ID_RE.test(replacementId))) || !withinScope(targetId) || !withinScope(replacementId) || (!teacherInitiated && directItemReview && targetId !== affectedId) || !question || replacementConflict || (suppliedSourceIndex !== null && (!Number.isInteger(suppliedSourceIndex) || suppliedSourceIndex < 0))) {
           return Response.json({ error: "invalid_child_repair_target" }, { status: 400 });
         }
         let priorPatch: Record<string, unknown> | null = null;
@@ -1287,9 +1291,10 @@ export default {
             ...(sourceReview ? { alternative: Number(item.alternative ?? 0) } : {}),
           };
         });
-        const invalidTarget = !QUESTION_ID_RE.test(targetId) || !question || (
+        const invalidTarget = !PARSED_CONTENT_QUESTION_ID_RE.test(targetId) || !question ||
+          (!QUESTION_ID_RE.test(targetId) && value.source_block_index !== question.source_block_index) || (
           !teacherInitiated && typeof exception.affected_id === "string" &&
-          QUESTION_ID_RE.test(exception.affected_id) && targetId !== exception.affected_id
+          PARSED_CONTENT_QUESTION_ID_RE.test(exception.affected_id) && targetId !== exception.affected_id
         );
         const sourceCorrectionRequired = exception.category === "mathematical_consistency_conflict" ||
           (Array.isArray(exception.suggestions) && exception.suggestions.some((item: any) => item?.guideline_provider_decision === "source_issue"));

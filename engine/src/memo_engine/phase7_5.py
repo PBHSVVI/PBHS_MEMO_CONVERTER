@@ -15,6 +15,7 @@ from .structure import (
 )
 
 QUESTION_ID_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2}){0,2}$")
+PARSED_CONTENT_QUESTION_ID_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2}){0,3}$")
 QUESTION_TOKEN_ANY_RE = re.compile(
     r"(?<![\d.])(\d{1,2}(?:\.\d{1,2}){0,2})(?![\d.])"
 )
@@ -742,6 +743,11 @@ def _apply_replace_item_content(
     active_id = str(affected_id or "").strip()
     replacement_id = str(patch.get("replacement_id") or target_id).strip()
     scope = patch.get("reconciliation_scope") or patch.get("correction_scope")
+    existing_parsed_item = (
+        scope in {"teacher_initiated_item", "content"}
+        and target_id == replacement_id == active_id
+        and PARSED_CONTENT_QUESTION_ID_RE.fullmatch(target_id)
+    )
     child_repair = scope == "suspicious_child"
     structured_mark_repair = scope in {
         "suspicious_child", "bounded_item_editor", "teacher_initiated_item",
@@ -754,10 +760,11 @@ def _apply_replace_item_content(
         and replacement_id.startswith(f"{active_id}.")
     )
     if (
-        not QUESTION_ID_RE.fullmatch(target_id)
-        or not QUESTION_ID_RE.fullmatch(replacement_id)
+        (not existing_parsed_item and (
+            not QUESTION_ID_RE.fullmatch(target_id) or not QUESTION_ID_RE.fullmatch(replacement_id)
+        ))
         or (child_repair and not valid_child_scope)
-        or (not child_repair and QUESTION_ID_RE.fullmatch(active_id) and target_id != active_id)
+        or (not child_repair and PARSED_CONTENT_QUESTION_ID_RE.fullmatch(active_id) and target_id != active_id)
     ):
         return None, _issue(
             "correction_target_invalid", affected_id,
@@ -765,7 +772,9 @@ def _apply_replace_item_content(
         )
     source_block = patch.get("source_block_index")
     question = _question(structure, target_id, source_block)
-    if question is None:
+    if question is None or (not QUESTION_ID_RE.fullmatch(target_id) and (
+        type(source_block) is not int or question.get("source_block_index") != source_block
+    )):
         return None, _issue(
             "correction_evidence_unresolved", target_id,
             f"Confirmed correction {correction_id} could not resolve Question {target_id}.",
