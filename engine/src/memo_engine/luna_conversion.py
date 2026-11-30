@@ -19,6 +19,7 @@ from .visual_evidence import spatial_visual_groups
 
 
 SOURCE_CONVERSION_VERSION = "source-memo-guidelines-v1"
+SOURCE_ADMISSION_ARTIFACT = "admission-v2"
 CONVERTER_ISSUE = "source_guideline_unverified"
 TEACHER_DECISION = "source_marking_clarification"
 MAX_GROUP_ITEMS = 12
@@ -57,13 +58,39 @@ def _group_questions(questions):
     return grouped
 
 
+def _admission_packet(qid, packets):
+    packet = packets[qid]
+    available = {str(row["question"]) for row in packet["prior_family_context"]}
+    current = tuple(map(int, qid.split(".")))
+    # Earlier same-family crops in this request are evidence too. They can
+    # precede the short context summary already included in the item packet.
+    preceding = [
+        {"question": earlier} for earlier in packets
+        if earlier not in available and earlier.split(".")[0] == qid.split(".")[0]
+        and tuple(map(int, earlier.split("."))) < current
+    ]
+    return {**packet, "prior_family_context": [*packet["prior_family_context"], *preceding]}
+
+
 def _schemas(ids):
     figure = {"anyOf": [{"type": "null"}, {**_arr({"type": "integer", "minimum": 0, "maximum": 1000}, 4), "minItems": 4}]}
+    checked_figure = {"type": "boolean"}
     return {
         "primary": _obj(**{qid: _obj(guideline=guideline_schema(), figure_bounds=figure) for qid in ids}),
-        "moderation": _obj(**{qid: _obj(review=review_schema(), figure_verified={"type": "boolean"}) for qid in ids}),
-        "verification": _obj(**{qid: review_schema(correction=False) for qid in ids}),
+        "moderation": _obj(**{qid: _obj(review=review_schema(), figure_verified=checked_figure,
+                                        corrected_figure_bounds=figure) for qid in ids}),
+        "verification": _obj(**{qid: _obj(review=review_schema(correction=False), figure_verified=checked_figure)
+                                  for qid in ids}),
     }
+
+
+def _figure_decision(draft, review, verify):
+    corrected = review["corrected_figure_bounds"]
+    if corrected is None:
+        return draft["figure_bounds"], review["figure_verified"]
+    # The second independent check sees and approves these exact revised bounds.
+    verdict = verify()
+    return corrected, verdict["review"]["decision"] == "approved" and verdict["figure_verified"]
 
 
 def _figure(asset, qid, bounds):
@@ -183,24 +210,39 @@ class SourceGuidelineConverter:
                 return response
 
             original = checked("primary", original_prompt)
-            moderation = checked("moderation", f"{prompt}\n{MODERATOR}\nIndependently verify figure bounds and each tick.\n{packed(original)}")
-            revised = {qid: row["review"]["revision"] for qid, row in moderation.items() if row["review"]["revision"]}
+            moderation = checked("moderation", f"{prompt}\n{MODERATOR}\nVerify each tick and the exact original figure "
+                                 f"bounds independently. If the original bounds crop the answer or include unrelated "
+                                 f"material, return corrected_figure_bounds and set figure_verified to false. "
+                                 f"Otherwise leave corrected_figure_bounds null.\n{packed(original)}")
+            revised = {
+                qid: {"guideline": row["review"]["revision"] or original[qid]["guideline"],
+                      "figure_bounds": (row["corrected_figure_bounds"] if row["corrected_figure_bounds"] is not None
+                                        else original[qid]["figure_bounds"])}
+                for qid, row in moderation.items() if row["review"]["revision"] or row["corrected_figure_bounds"] is not None
+            }
             verified = None
 
             def verify(qid):
                 nonlocal verified
                 if verified is None:
-                    verified = checked("verification", f"{prompt}\n{VERIFY}\nAssess these revisions and approve unchanged correct items.\n{packed(revised)}")
+                    verified = checked("verification", f"{prompt}\n{VERIFY}\nFor each revision check whether the exact "
+                                       f"figure bounds enclose the complete answer figure and exclude unrelated material. "
+                                       f"Assess the supplied revisions.\n{packed(revised)}")
                 return verified[qid]
 
             for q in group:
                 qid = str(q["question_id"])
-                asset, packet = question_assets[qid], packets[qid]
+                asset, packet = question_assets[qid], _admission_packet(qid, packets)
                 draft, review = original[qid], moderation[qid]
-                outcome = evaluate(draft["guideline"], lambda _: review["review"], lambda _: verify(qid), packet)
-                if outcome["guideline"] and review["figure_verified"]:
+                outcome = evaluate(draft["guideline"], lambda _: review["review"], lambda _: verify(qid)["review"], packet)
+                if outcome["guideline"]:
+                    bounds, figure_verified = _figure_decision(draft, review, lambda: verify(qid))
+                    outcome["figure_bounds"] = bounds
+                    if not figure_verified:
+                        outcome["issues"].append("source_figure_unverified")
+                if outcome["guideline"] and not outcome["issues"]:
                     try:
-                        figures = _figure(asset, qid, draft["figure_bounds"])
+                        figures = _figure(asset, qid, bounds)
                         target = copy.deepcopy(q)
                         target["spatial_visual_groups"] = figures
                         candidate = project(target, packet, outcome["guideline"], outcome,
@@ -211,8 +253,6 @@ class SourceGuidelineConverter:
                         outcome["issues"].append("source_projection_unverified")
                     else:
                         projected[qid] = candidate
-                elif outcome["guideline"]:
-                    outcome["issues"].append("source_figure_unverified")
                 records[qid] = {**outcome, "source_sha256": packet["crop_sha256"], "admitted": qid in projected}
                 if qid not in projected:
                     result["exceptions"].append(_exception(q, asset, outcome))
@@ -223,5 +263,5 @@ class SourceGuidelineConverter:
             elif qid in records:
                 # Incomplete working remains in the audit, outside scoring.
                 question.update(mark_points=[], computed_shorthand_marks=0)
-        save("admission", records)
+        save(SOURCE_ADMISSION_ARTIFACT, records)
         return result, records

@@ -820,9 +820,15 @@ def _apply_replace_item_content(
         trial_question = _question(trial, target_id, source_block)
         normalized_points = list((trial_question or {}).get("mark_points") or [])
         reviewed_category = patch.get("source_exception_category") or category
-        if reviewed_category in {
+        reviewed_source_guideline = category == "source_marking_clarification" and any(
+            row.get("category") == category and row.get("affected_id") == target_id
+            and any(suggestion.get("clarification") and suggestion.get("source_block_index") == source_block
+                    for suggestion in row.get("suggestions") or [])
+            for row in structure.get("exceptions", [])
+        )
+        if (reviewed_source_guideline or reviewed_category in {
             "marking_interpretation_review", "mathematical_consistency_conflict", "post_correction_source_decision",
-        } and patch.get("reinterpretation_method") in {"structured_content_editor", "structured_numbered_marking"}:
+        }) and patch.get("reinterpretation_method") in {"structured_content_editor", "structured_numbered_marking"}:
             for point in normalized_points:
                 point["notation"] = "teacher_scheme_confirmed"
         mark_total = (applied_marks or {}).get("mark_total")

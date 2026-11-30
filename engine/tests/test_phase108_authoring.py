@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from engine.src.memo_engine.simple_guideline import CHECKS, compile_guideline, evaluate, project
+from engine.src.memo_engine.simple_guideline import CHECKS, compile_guideline, display_latex, evaluate, project
 
 
 PACKET = {"question": "8.3", "allocation": 2, "crop_sha256": "digest",
@@ -29,6 +29,17 @@ def guideline():
 def review(revision=None):
     return {"decision": "corrected" if revision else "approved", "explanation": "",
             "revision": revision, **dict.fromkeys(CHECKS, True)}
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    (r"3<-x\le7\quad\Rightarrow\quad-7\le x<-3", r"3<-x\leq7 \Rightarrow -7\leq x<-3"),
+    (r"\therefore\quad12+2x=3x+14", r"\therefore 12+2x=3x+14"),
+    (r"x\in\mathbb{R},\quad x\ne0", r"x\inℝ, x\neq0"),
+    (r"x=0\ne1", r"x=0\neq1"),
+    (r"\nefarious{1}", None),
+])
+def test_standard_mathematical_notation_accepts_compact_control_words(source, expected):
+    assert display_latex(source) == expected
 
 
 def test_independent_moderator_gets_draft_before_technical_validation():

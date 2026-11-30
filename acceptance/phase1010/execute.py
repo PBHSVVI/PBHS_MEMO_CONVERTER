@@ -13,7 +13,7 @@ from pathlib import Path
 from acceptance.phase108.evidence import publish
 from engine.src.memo_engine.cli import run_job
 from engine.src.memo_engine.http import SupabaseRest
-from engine.src.memo_engine.luna_conversion import SourceGuidelineConverter
+from engine.src.memo_engine.luna_conversion import SOURCE_ADMISSION_ARTIFACT, SourceGuidelineConverter
 from engine.src.memo_engine.luna_trial import AUTHORIZATION_ENV, LunaTrial
 from engine.src.memo_engine.openai_credit import BUCKET, PBHS_URL
 from engine.src.memo_engine.phase103_replay import _bound_job
@@ -67,12 +67,13 @@ def main(mode):
     if mode == "recheck":
         files["review.json"] = (work / "review.json").read_bytes()
     prefix = f"{original['user_id']}/{job_id}"
-    for name in ("canonical", "validation", "normalized", "structure", "source-guidelines/admission"):
+    for name in ("canonical", "validation", "normalized", "structure", f"source-guidelines/{SOURCE_ADMISSION_ARTIFACT}"):
         try:
             data = db.download_object(BUCKET, f"{prefix}/internal/{name}.json")
         except RuntimeError:
             continue
-        files[f"{name}.json"] = data
+        evidence_name = "source-guidelines/admission" if name.startswith("source-guidelines/") else name
+        files[f"{evidence_name}.json"] = data
     for name in ("memo.docx", "memo.pdf"):
         if finish["status"] == "complete":
             files[name] = db.download_object(BUCKET, f"{prefix}/output/{name}")

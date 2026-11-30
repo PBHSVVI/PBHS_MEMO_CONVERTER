@@ -83,10 +83,13 @@ def display_latex(value):
     if not value:
         return None
     value = value.strip().removeprefix(r"\(").removesuffix(r"\)").strip("$").strip()
-    value = re.sub(r"\\(?:dfrac|tfrac)\b", lambda _: r"\frac", value)
-    value = re.sub(r"\\longrightarrow\b", lambda _: r"\to", value)
-    value = re.sub(r"\\ne\b", lambda _: r"\neq", value)
-    value = re.sub(r"\\(?:displaystyle|textstyle|quad|qquad)\b", " ", value)
+    # A TeX control word ends at the next non-letter, including a digit.
+    aliases = {"dfrac": "frac", "tfrac": "frac", "longrightarrow": "to",
+               "ne": "neq", "le": "leq", "ge": "geq"}
+    value = re.sub(r"\\(dfrac|tfrac|longrightarrow|ne|le|ge)(?![A-Za-z])",
+                   lambda match: "\\" + aliases[match[1]], value)
+    value = re.sub(r"\\(?:displaystyle|textstyle|quad|qquad)(?![A-Za-z])", " ", value)
+    value = re.sub(r"\\mathbb\s*\{\s*R\s*\}", "ℝ", value)
     value = re.sub(r"\\[,;:!]", " ", value)
     value = re.sub(r"\\(?:Bigg|bigg|Big|big)(?:l|r)?(?=[()\[\]\\])", "", value)
     normalized, error = normalize_visual_math(value)
