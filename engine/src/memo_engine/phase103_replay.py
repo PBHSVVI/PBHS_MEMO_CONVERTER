@@ -32,6 +32,7 @@ from .provider_fabric import (
 from .renderer import render_outputs
 from .semantic import interpret_semantics
 from .structure import extract_structure
+from .visual_coordinates import openai_crop_pixels
 from .visual_evidence import (
     _vision_schema, bind_scanned_pdf_evidence, ensure_visual_evidence_ids,
     fuse_visual_evidence, validate_visual_response, visual_cache_is_complete, visual_system_prompt,
@@ -219,7 +220,41 @@ def inspect_comparison(db: SupabaseRest, trial: LunaTrial, comparison_run: str) 
     }
 
 
-def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False) -> dict:
+def _reuse_comparison(db, trial, job, comparison_run, visual, crop_bytes):
+    if not re.fullmatch(r"\d{1,20}", comparison_run):
+        raise ValueError("Invalid private comparison run")
+    prefix = f"{trial.owner_id}/phase103-comparisons/{comparison_run}"
+    reference = db.download_json(BUCKET, f"{prefix}/canonical.json")
+    if reference["audit"]["job_id"] != job["id"] or [item["sha256"] for item in reference["source"]["files"]] != [trial.source_sha256]:
+        raise ValueError("Comparison identity differs from the bound source")
+    saved_marking = db.download_json(BUCKET, f"{prefix}/marking-checkpoint.json")
+    saved_verification = db.download_json(BUCKET, f"{prefix}/verification-checkpoint.json")
+    if saved_marking["job_id"] != job["id"] or saved_verification.get("job_id", job["id"]) != job["id"]:
+        raise ValueError("Saved checkpoint belongs to another job")
+    reread = db.download_json(BUCKET, f"{prefix}/evidence/7.1.2.3.json")
+    observed = reread["evidence"] + reread["mark_changes"]
+    paths = {item["rendered_asset_ref"] for item in observed}
+    if len(paths) != 1:
+        raise ValueError("Saved reread has no unique focused crop")
+    path = paths.pop()
+    asset = next(row for row in visual["assets"] if row["path"] == path)
+    if asset["question_refs"] != ["7.1.2.3"] or hashlib.sha256(crop_bytes[path]).hexdigest() != asset["sha256"]:
+        raise ValueError("Saved reread focus differs")
+    provenance = reread["coordinate_provenance"]
+    regenerated = openai_crop_pixels(provenance["provider_response"], asset["pixel_width"], asset["pixel_height"])
+    if regenerated["coordinate_provenance"] != provenance:
+        raise ValueError("Saved reread provenance differs")
+    for item in observed:
+        if (item["page"] != asset["page"] or item["render_bbox"] != asset["render_bbox"]
+                or item["provider_response_digest"] != provenance["provider_response_digest"]):
+            raise ValueError("Saved observation moved outside its exact verified crop")
+    visual["evidence"].extend(reread["evidence"])
+    visual["mark_changes"].extend(reread["mark_changes"])
+    ensure_visual_evidence_ids(visual["evidence"])
+    return saved_marking, saved_verification
+
+
+def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = False, comparison_run: str = "") -> dict:
     progress("authorisation")
     job = _bound_job(db, trial)
     job_id = job["id"]
@@ -256,6 +291,11 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
     progress("coordinate_replay")
     visual, crops = bind_scanned_pdf_evidence(source, normalized, saved)
     crop_bytes = {row["path"]: row["data"] for row in crops}
+    if comparison_run:
+        progress("saved_comparison")
+        stored["marking_interpretation"], stored["guideline_verification"] = _reuse_comparison(
+            db, trial, job, comparison_run, visual, crop_bytes,
+        )
     structure = fuse_visual_evidence(structure, visual)
     started_counts = Counter()
     original_ledger = reconcile_ledger(db)
@@ -336,6 +376,10 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         verifier=verification_callback, cached=stored["guideline_verification"],
         checkpoint=verification_checkpoint, **verify_caps,
     )
+    if comparison_run:
+        if (not all(q["cache_hit"] for q in marking["questions"])
+                or set(verification["items"]) != set(stored["guideline_verification"]["items"])):
+            raise ValueError("Saved comparison replay changed a material checkpoint identity")
     semantic = interpret_semantics(marked, classifier=semantic_callback)
     canonical, validation, _ = build_canonical_memo(job, ingestion, normalized, marked, semantic, source)
     if targeted:
@@ -344,6 +388,14 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         if canonical["status"] == "render_ready" and validation["passed"]:
             progress("private_render")
             output = _render_private(db, private_prefix, canonical, source, crops)
+    if comparison_run:
+        run_id = os.environ["GITHUB_RUN_ID"]
+        if not re.fullmatch(r"\d{1,20}", run_id):
+            raise ValueError("Invalid private replay run")
+        private_prefix = f"{trial.owner_id}/phase104-comparisons/{run_id}"
+        db.upload_json(BUCKET, f"{private_prefix}/canonical.json", canonical, upsert=False)
+        db.upload_json(BUCKET, f"{private_prefix}/validation.json", validation, upsert=False)
+        db.upload_json(BUCKET, f"{private_prefix}/verification.json", verification, upsert=False)
     progress("reconcile")
     ledger = reconcile_ledger(db)
     if db.get_job(job_id) != job or _count_corrections(db, job_id):
@@ -388,6 +440,8 @@ def replay(db: SupabaseRest, trial: LunaTrial, progress, *, targeted: bool = Fal
         "new_priced_nusd": ledger["trial_priced_nusd"] - original_ledger["trial_priced_nusd"],
         "requested_by_stage": dict(started_counts),
         "request_plan": request_plan,
+        "saved_marking_packets_reused": sum(q["cache_hit"] for q in marking["questions"]),
+        "saved_verification_packets_reused": len(verification["items"]) if comparison_run else 0,
         "private_render": output,
         "remaining_review": sorted({(e["category"], str(identifier))
                                     for e in canonical["exceptions"] for identifier in e["affected_ids"] or ["document"]}),
@@ -414,6 +468,8 @@ def main() -> int:
         if mode == "checkpoint_audit":
             progress("checkpoint_audit")
             report = inspect_comparison(db, trial, os.environ.get("PHASE103_SOURCE_RUN", ""))
+        elif mode == "admission_replay":
+            report = replay(db, trial, progress, comparison_run=os.environ["PHASE103_SOURCE_RUN"])
         else:
             report = replay(db, trial, progress, targeted=mode == "targeted")
         progress("report", report)

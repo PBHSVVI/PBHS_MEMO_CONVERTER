@@ -856,6 +856,9 @@ def _split_alternative_segments(segments: list[dict[str, Any]]) -> list[list[dic
         # confusing ordinary inline "or" answer notation with competing
         # solution paths.
         match = re.match(r"(?i)^\s*OR\b", raw_text)
+        if segment.get("source_alternative_start") and match is None:
+            branches.append([segment])
+            continue
         if collapsed.upper() == "OR" or match is not None:
             branches.append([])
             if match is not None and match.end() < len(raw_text):
@@ -939,6 +942,7 @@ def _content_segments(
                     "confidence": segment.get("confidence"),
                 },
                 "canonical_latex": segment.get("canonical_latex"),
+                **({"source_alternative_start": True} if segment.get("source_alternative_start") else {}),
                 "evidence_order": int(segment.get("evidence_order") or 0),
                 "interpretation_evidence_id": segment.get("interpretation_evidence_id"),
             }
