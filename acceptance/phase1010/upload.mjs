@@ -20,6 +20,27 @@ const actor = requireResult(await admin.auth.admin.createUser({email, password, 
 requireResult(await admin.from('department_profiles').insert({user_id: actor.id,
   email, display_name: 'Isolated qualification teacher', role: 'teacher', active: true, must_change_password: false}), 'Test profile setup');
 const { user } = requireResult(await client.auth.signInWithPassword({email, password}), 'Teacher sign-in');
+
+async function discloseFailure(error) {
+  const response = error?.details?.cause?.context || error?.context;
+  const body = response && await response.clone().json().catch(() => ({}));
+  const code = [body?.error, body?.code, body?.detail, error?.code].filter(value=>
+    typeof value === 'string' && /^[a-z0-9_]{1,70}$/i.test(value));
+  return {status: response?.status || 0, code: code.join(' ')};
+}
+
+let ready = false;
+let diagnostic;
+for(let attempt=0;attempt<24;attempt++) {
+  const probe = await client.functions.invoke('dispatch-memo',{body:{}});
+  diagnostic = await discloseFailure(probe.error);
+  if(diagnostic.status===400 && diagnostic.code.includes('invalid_job_id')) {ready=true;break;}
+  if(diagnostic.status===401 || diagnostic.status===403) break;
+  await new Promise(resolve=>setTimeout(resolve,2000));
+}
+if(!ready) throw new Error(`Authenticated dispatch preflight did not pass (${diagnostic.status} ${diagnostic.code})`);
+console.log('Authenticated dispatch preflight verified');
+
 const vite = await createServer({root: 'web', server:{middlewareMode:true}});
 try {
   const { createAndDispatchJob } = await vite.ssrLoadModule('/src/lib/memoService.js');
@@ -35,6 +56,9 @@ try {
   try {
     job = await createAndDispatchJob({client,user,file,filingMetadata:serializeFilingMetadata(filing),
       displayName:suggestedDisplayName(filing),onStep:step=>steps.push(step)});
+  } catch (error) {
+    const {status,code} = await discloseFailure(error);
+    throw new Error(`Authorised upload stopped at ${steps.at(-1) || 'file validation'} (${status || 'local'} ${code})`);
   } finally { crypto.randomUUID = originalUUID; }
   if (job.id !== process.env.MEMO_PHASE1010_JOB || job.status !== 'dispatched' || steps.join() !== 'creating,uploading,dispatching,started') {
     throw new Error('The ordinary upload flow did not dispatch the isolated job');
