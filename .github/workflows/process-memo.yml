@@ -196,7 +196,7 @@ jobs:
           MEMO_LUNA_STAFF_WORKER_TOKEN: ${{ secrets.MEMO_LUNA_STAFF_WORKER_TOKEN }}
           MEMO_LUNA_QUALIFICATION_EMAIL: ${{ vars.MEMO_LUNA_QUALIFICATION_EMAIL }}
         run: |
-          python -m pip install --disable-pip-version-check playwright
+          python -m pip install --disable-pip-version-check -r engine/requirements.txt playwright
           python -m acceptance.phase1015.smoke
       - name: Save synthetic browser downloads
         if: success()
