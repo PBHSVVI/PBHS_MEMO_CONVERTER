@@ -8,3 +8,6 @@ verify_jwt = true
 
 [functions.complete-first-login]
 verify_jwt = true
+
+[functions.manage-staff]
+verify_jwt = true

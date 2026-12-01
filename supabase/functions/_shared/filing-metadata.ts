@@ -1,6 +1,6 @@
 export type FilingMetadata = {
   schema_version: "1.0";
-  subject_scope: "mathematics" | "fs_mathematics";
+  subject_scope: "mathematics" | "fs_mathematics" | "mathematical_literacy";
   form: number;
   assessment_type: "class_test" | "standardised_test" | "investigation" | "examination";
   term: number;
@@ -20,7 +20,7 @@ export class FilingMetadataError extends Error {
 }
 
 const OUTER = new Set(["schema_version", "subject_scope", "form", "assessment_type", "term", "year", "assessment_number", "paper", "duration"]);
-const SUBJECTS = new Set(["mathematics", "fs_mathematics"]);
+const SUBJECTS = new Set(["mathematics", "fs_mathematics", "mathematical_literacy"]);
 const TYPES = new Set(["class_test", "standardised_test", "investigation", "examination"]);
 const encoder = new TextEncoder();
 

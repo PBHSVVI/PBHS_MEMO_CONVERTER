@@ -1,6 +1,7 @@
 export const SUBJECT_OPTIONS = Object.freeze([
   { value: "mathematics", label: "Mathematics" },
   { value: "fs_mathematics", label: "FS Mathematics" },
+  { value: "mathematical_literacy", label: "Mathematical Literacy" },
 ]);
 export const FORM_OPTIONS = Object.freeze([1, 2, 3, 4, 5].map((value) => ({ value, label: `Form ${value}` })));
 export const ASSESSMENT_TYPE_OPTIONS = Object.freeze([

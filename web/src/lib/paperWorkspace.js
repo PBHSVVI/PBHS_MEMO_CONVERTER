@@ -1,6 +1,7 @@
 const SUBJECT_LABELS = Object.freeze({
   mathematics: "Mathematics",
   fs_mathematics: "FS Mathematics",
+  mathematical_literacy: "Mathematical Literacy",
 });
 
 export const DEPARTMENTS = Object.freeze(Object.entries(SUBJECT_LABELS).map(([value, label]) => ({ value, label })));
@@ -16,9 +17,7 @@ export const FORMS = Object.freeze([1, 2, 3, 4, 5]);
 
 export function subjectScope(value) {
   const normalized = String(value || "").replace(/\s+/g, " ").trim().toUpperCase();
-  if (normalized === "MATHEMATICS") return "mathematics";
-  if (normalized === "FS MATHEMATICS") return "fs_mathematics";
-  return null;
+  return DEPARTMENTS.find(({ label }) => label.toUpperCase() === normalized)?.value ?? null;
 }
 
 export function formNumber(value) {
@@ -41,7 +40,7 @@ export function ownerJobPaper(job, user) {
   const canonical = job?.teacher_metadata?.values || {};
   const filing = job?.filing_metadata || {};
   const metadata = filing.schema_version === "1.0" ? {
-    subject: filing.subject_scope === "fs_mathematics" ? "FS MATHEMATICS" : filing.subject_scope === "mathematics" ? "MATHEMATICS" : null,
+    subject: SUBJECT_LABELS[filing.subject_scope]?.toUpperCase() || null,
     exam_type: filing.assessment_type,
     paper: filing.paper?.value ? `PAPER ${filing.paper.value}` : null,
     grade_label: filing.form ? `FORM ${filing.form}` : null,

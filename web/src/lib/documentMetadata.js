@@ -1,3 +1,5 @@
+import { DEPARTMENTS } from "./paperWorkspace";
+
 export const METADATA_FIELDS = [
   "subject",
   "paper",
@@ -33,9 +35,7 @@ function compactText(value) {
 }
 
 export function uploadMetadataFromDashboard(context = {}) {
-  const subject = context.department === "fs_mathematics"
-    ? "FS MATHEMATICS"
-    : context.department === "mathematics" ? "MATHEMATICS" : "";
+  const subject = DEPARTMENTS.find(({ value }) => value === context.department)?.label.toUpperCase() || "";
   const form = Number(context.form);
   return normalizeMetadataDraft({
     subject,

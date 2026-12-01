@@ -57,4 +57,5 @@ def test_expected_migration_history_is_explicit():
         "0010_support_incident_source_filename.sql",
         "20261013121004_temporary_first_login_password.sql",
         "20261014094701_department_filing_metadata.sql",
+        "20261130203907_phase1014_staff_administration.sql",
     }

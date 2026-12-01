@@ -10,6 +10,7 @@ import { inviteRouteState, normalSignInUrl } from "./lib/inviteOnboarding";
 import { SupportIncident } from "./components/SupportIncident";
 import { MandatoryPasswordChange } from "./components/MandatoryPasswordChange";
 import { FIRST_LOGIN, firstLoginStatus } from "./lib/firstLogin";
+import { Administration } from "./components/Administration";
 
 export function App({ client = defaultClient }) {
   const [auth, setAuth] = useState({ loading: true, session: null });
@@ -17,6 +18,7 @@ export function App({ client = defaultClient }) {
   const [inviteRoute, setInviteRoute] = useState(() => inviteRouteState());
   const [setupComplete, setSetupComplete] = useState(false);
   const [firstLogin, setFirstLogin] = useState({ loading: false, status: null });
+  const [administrator, setAdministrator] = useState(null);
   const updateCurrentJob = useCallback((job) => {
     setScreen((current) => current.name === "progress" ? { ...current, job } : current);
   }, []);
@@ -54,6 +56,16 @@ export function App({ client = defaultClient }) {
     });
     return () => { mounted = false; };
   }, [client, auth.session?.user?.id, inviteRoute.active]);
+
+  useEffect(() => {
+    const userId = auth.session?.user?.id;
+    if (!client || !userId || firstLogin.status !== FIRST_LOGIN.READY) return undefined;
+    let mounted = true;
+    client.rpc("pbhs_is_application_administrator").then(({ data, error }) => {
+      if (mounted) setAdministrator(data === true && !error ? userId : null);
+    });
+    return () => { mounted = false; };
+  }, [client, auth.session?.user?.id, firstLogin.status]);
 
   if (!client) {
     return <main className="center-message"><section className="notice danger">{configurationError}</section></main>;
@@ -119,12 +131,16 @@ export function App({ client = defaultClient }) {
         </button>
         <div className="account">
           <button className="button home-action" onClick={dashboard}>Home</button>
+          {administrator === user.id && <button className="button quiet" onClick={() => setScreen({ name: "administration", job: null })}>Administration</button>}
           <SupportIncident client={client} user={user} context={{ job: screen.job, currentView: screen.name }} />
           <span className="account-identity"><small>Teacher workspace</small>{user.email}</span>
           <button className="button quiet" onClick={() => client.auth.signOut()}>Sign out</button>
         </div>
       </header>
 
+      {screen.name === "administration" && administrator === user.id && (
+        <Administration client={client} user={user} onBack={dashboard} />
+      )}
       {screen.name === "dashboard" && (
         <Dashboard
           client={client}
