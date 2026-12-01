@@ -309,21 +309,20 @@ def _prepare_latex(latex: str) -> str:
 
 
 def _separate_math_lines(latex: str) -> list[str]:
-    """Split packed working at top-level semicolons, keeping coordinates and notes intact."""
+    """Split top-level semicolons and TeX line breaks before creating native equations."""
     parts = []
     start = depth = 0
-    for index, character in enumerate(latex):
-        if index and latex[index - 1] == "\\":
-            continue
+    for match in re.finditer(r"\\\\|\\.|[()[\]{};]", latex):
+        character = match.group()
         if character in "([{":
             depth += 1
         elif character in ")]}":
             depth -= 1
             if depth < 0:
                 return [latex]
-        elif character == ";" and depth == 0:
-            parts.append(latex[start:index].strip())
-            start = index + 1
+        elif character in (";", r"\\") and depth == 0:
+            parts.append(latex[start:match.start()].strip())
+            start = match.end()
     parts.append(latex[start:].strip())
     return parts if depth == 0 and all(parts) else [latex]
 

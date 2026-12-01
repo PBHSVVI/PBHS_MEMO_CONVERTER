@@ -183,12 +183,14 @@ export default {
 
     const claimedFromStatus = visibleJob.status;
     const claimedFromStage = visibleJob.stage;
+    const renderRetry = claimedFromStatus === "failed_retryable" && claimedFromStage === "rendering_failed";
+    const dispatchStage = reviewedFiling ? "phase8_filing_redispatch" : renderRetry ? "phase6_render_redispatch" : "dispatch";
     const now = new Date().toISOString();
     const nextRevision = Number(visibleJob.teacher_metadata_revision ?? 0) +
       (hasMetadata ? 1 : 0);
     const claimValues: Record<string, unknown> = {
       status: "dispatched",
-      stage: reviewedFiling ? "phase8_filing_redispatch" : "dispatch",
+      stage: dispatchStage,
       attempt_count: Number(visibleJob.attempt_count ?? 0) + 1,
       dispatched_at: now,
       updated_at: now,

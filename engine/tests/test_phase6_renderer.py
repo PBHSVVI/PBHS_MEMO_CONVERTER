@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+import pytest
 from docx import Document
 
 from engine.src.memo_engine.cli import fail_processing_job
@@ -38,6 +39,19 @@ def test_packed_working_breaks_between_equations_but_not_inside_coordinates_or_i
     latex = r"A(-4;0);x\in(-\infty;4];\frac{1}{2}=0{,}5"
     assert _separate_math_lines(latex) == [r"A(-4;0)", r"x\in(-\infty;4]", r"\frac{1}{2}=0{,}5"]
     assert _math_display_parts({"math": {"canonical_latex": latex}}).count(("text", "\n")) == 2
+
+
+def test_tex_row_break_splits_two_inequalities_into_native_equations():
+    first, second = r"1<-t\leq 4", r"-4\leq t<-1"
+    block = {"type": "math", "math": {"canonical_latex": first + r"\\" + second}}
+    assert _math_display_parts(block) == [("math", first), ("text", "\n"), ("math", second)]
+    assert _separate_math_lines(r"\text{first\\second}") == [r"\text{first\\second}"]
+    assert _separate_math_lines(first + r"\\") == [first + r"\\"]
+    if not shutil.which("pandoc"):
+        pytest.skip("Pandoc is required for native equation conversion")
+    canonical = {"questions": [{"context_blocks": [block]}]}
+    bank = _pandoc_math_bank(canonical)
+    assert list(bank) == [first, second]
 
 
 def test_shared_sentence_with_inline_variable_names_wraps_as_prose():
