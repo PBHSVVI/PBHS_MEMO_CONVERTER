@@ -277,22 +277,37 @@ def _review_assets(question, asset, questions, source, store_crop):
 
 
 class SourceGuidelineConverter:
-    def __init__(self, *, job_id, trial, credit_db, env, examples):
+    def __init__(self, *, job_id, trial, credit_db, env, examples, staff_credit=None):
         if credit_db.base != PBHS_URL or len(packed(examples).encode()) > 12_000:
             raise ValueError("Invalid scoped source conversion configuration")
         self.job_id, self.trial, self.db, self.env, self.examples = job_id, trial, credit_db, env, examples
+        self.staff_credit = staff_credit
 
     def require_source(self, job, source):
+        if getattr(self, "staff_credit", None) is not None:
+            try:
+                if (job["id"] != self.job_id or job["user_id"] != self.trial.owner_id
+                        or job["source_filename"] != self.trial.source_name
+                        or source["sha256"] != self.trial.source_sha256
+                        or not self.staff_credit.scope(source["sha256"])):
+                    raise ValueError("The job and source binding did not match")
+            except Exception:
+                raise LunaTrialFailure("STAFF_LUNA_SOURCE_NOT_AUTHORISED",
+                                       "This upload could not be authorised for staff conversion.") from None
+            return
         self.trial.require_active(datetime.now(UTC))
         if (job["id"] != self.job_id or job["source_filename"] != self.trial.source_name
                 or not self.trial.matches_filing(job) or source["sha256"] != self.trial.source_sha256):
             raise LunaTrialFailure("LUNA_TRIAL_SOURCE_MISMATCH", "The source differs from the authorised conversion.")
 
     def _ask(self, *, key, stage, prompt, schema, images, save):
-        self.trial.require_active(datetime.now(UTC))
+        credit = getattr(self, "staff_credit", None)
+        if credit is None:
+            self.trial.require_active(datetime.now(UTC))
+            credit = Phase107CreditRPC(self.db, self.env["MEMO_PHASE107_WORKER_TOKEN"])
         identity = fingerprint([SOURCE_CONVERSION_VERSION, key, stage, prompt, schema,
                                 [hashlib.sha256(data).hexdigest() for data, _ in images]])
-        ledger = RollingRequestLedger(Phase107CreditRPC(self.db, self.env["MEMO_PHASE107_WORKER_TOKEN"]),
+        ledger = RollingRequestLedger(credit,
             job=self.job_id, source_digest=self.trial.source_sha256, item=key, purpose=stage, request_digest=identity,
             persist_receipt=lambda receipt: save(f"{key}-{stage}-receipt", receipt))
         env = {**self.env, "MEMO_LUNA_BOUND_JOB": self.job_id, "SUPABASE_URL": self.db.base}

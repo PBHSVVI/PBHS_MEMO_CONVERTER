@@ -480,7 +480,7 @@ def _ocr_image(image_bytes: bytes, *, layout_mode: int | None = None) -> str:
     return result.stdout.decode("utf-8", errors="replace")
 
 
-def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
+def normalize_pdf(data: bytes, ingestion: dict[str, Any], *, require_layout: bool = False) -> dict[str, Any]:
     from .pdf_layout import build_pdf_document_map, ocr_layout_words
 
     try:
@@ -590,7 +590,7 @@ def normalize_pdf(data: bytes, ingestion: dict[str, Any]) -> dict[str, Any]:
                     **screen_pdf_page(page, digital_text),
                 }
             )
-        document_map = build_pdf_document_map(pages, layouts, reread_label=reread_label) if ocr_attempted else None
+        document_map = build_pdf_document_map(pages, layouts, reread_label=reread_label) if ocr_attempted or require_layout else None
     finally:
         document.close()
 
@@ -655,6 +655,8 @@ def normalize_source(
     job: dict[str, Any],
     source_bytes: bytes,
     ingestion: dict[str, Any],
+    *,
+    require_pdf_layout: bool = False,
 ) -> dict[str, Any]:
     source = ingestion["source"]
     kind = source["detected_kind"]
@@ -669,7 +671,7 @@ def normalize_source(
     if kind == "docx":
         content = normalize_docx(source_bytes)
     elif kind == "pdf":
-        content = normalize_pdf(source_bytes, ingestion)
+        content = normalize_pdf(source_bytes, ingestion, require_layout=require_pdf_layout)
     elif kind in {"png", "jpeg"}:
         content = normalize_image(kind, source_bytes)
     else:

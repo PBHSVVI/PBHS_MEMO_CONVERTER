@@ -38,6 +38,22 @@ def normalize_layout(sheets, *, digital_pages=(), scanned=True):
     return {"job_id": "synthetic", "content": {"kind": "pdf", "pages": pages, "document_map": layout}}
 
 
+def test_separated_allocation_can_be_inside_the_page_margin():
+    normalized = normalize_layout([[
+        (30, 35, "QUESTION 1"),
+        (80, 45, "1.1 Expand the expression"), (80, 375, "(2)"),
+        (130, 45, "1.2 Evaluate f at (3)"),
+        (180, 45, "1.3 Read the value (1) then explain"),
+        (230, 45, "1.4 Calculate the result"), (230, 525, "(2)"),
+        (290, 530, "[4]"), (340, 390, "TOTAL: 4 MARKS"),
+    ]])
+    structure = extract_structure(normalized)
+    scored = {q["question_id"]: q["printed_marks"] for q in structure["questions"]}
+    assert scored["1.1"] == scored["1.4"] == 2
+    assert scored["1.2"] is None and scored["1.3"] is None
+    assert structure["summary"]["observed_document_total"] == 4
+
+
 def test_scan_hierarchy_totals_metadata_and_physical_evidence():
     sheets = [
         [(80, 35, "FORM IV MATHEMATICS PAPER 2 NOVEMBER 2026"), (110, 35, "TIME: 2 HOURS"),

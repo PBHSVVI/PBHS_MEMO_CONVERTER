@@ -80,17 +80,19 @@ def _inventory(words: list[dict], bounds: list[float]) -> dict[str, Any]:
                                      "continued": bool(heading[2]), "line": text})
         token = first["text"].rstrip(".")
         tail = line[1]["text"] if len(line) >= 2 else ""
-        if x <= left + .28 * width and _CHILD.fullmatch(token) and not re.match(r"^[=<>≤≥×÷+*/]", tail):
+        is_item_line = x <= left + .28 * width and _CHILD.fullmatch(token) and not re.match(r"^[=<>≤≥×÷+*/]", tail)
+        if is_item_line:
             found["children"].append({"question_id": token, "bbox": first["bbox"], "line": text})
         if total := _TOTAL.fullmatch(text):
             found["totals"].append({"value": int(total[1]), "bbox": _union([w["bbox"] for w in line]), "line": text})
             continue
         for word in line:
-            if word["bbox"][0] < left + .75 * width:
-                continue
-            if item := _ITEM_MARK.fullmatch(word["text"]):
+            at_margin = word["bbox"][0] >= left + .75 * width
+            separated_suffix = (is_item_line and len(line) > 2 and word is line[-1]
+                                and word["bbox"][0] - line[-2]["bbox"][2] >= max(24, .05 * width))
+            if (at_margin or separated_suffix) and (item := _ITEM_MARK.fullmatch(word["text"])):
                 found["marks"].append({**word, "value": int(item[1])})
-            if subtotal := _SUBTOTAL.fullmatch(word["text"]):
+            if at_margin and (subtotal := _SUBTOTAL.fullmatch(word["text"])):
                 found["subtotals"].append({**word, "value": int(subtotal[1])})
     return {**found, "lines": lines}
 

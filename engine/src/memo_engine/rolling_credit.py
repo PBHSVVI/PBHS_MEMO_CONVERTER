@@ -116,6 +116,9 @@ def historical_inventory(db) -> dict:
 class Phase107CreditRPC:
     """The three Phase 10.7 operations on the existing server-side HTTPS API."""
 
+    prefix = "pbhs_phase107_"
+    worker_header = "X-PBHS-Phase107-Worker"
+
     def __init__(self, db, worker_token):
         if db.base != PBHS_URL or not re.fullmatch(r"[0-9a-f]{64}", worker_token):
             raise ValueError("The isolated PBHS HTTPS worker is not configured")
@@ -124,9 +127,9 @@ class Phase107CreditRPC:
 
     def _call(self, operation, body):
         raw = self.db._request_bytes(
-            "POST", f"/rest/v1/rpc/pbhs_phase107_{operation}",
+            "POST", f"/rest/v1/rpc/{self.prefix}{operation}",
             body=json.dumps(body).encode("utf-8"), content_type="application/json",
-            extra_headers={"X-PBHS-Phase107-Worker": self.worker_token},
+            extra_headers={self.worker_header: self.worker_token},
         )
         return json.loads(raw)
 
@@ -141,6 +144,24 @@ class Phase107CreditRPC:
 
     def settle(self, body):
         return self._call("settle", body)
+
+
+class StaffCreditRPC(Phase107CreditRPC):
+    prefix = "pbhs_staff_luna_"
+    worker_header = "X-PBHS-Staff-Luna-Worker"
+
+    def __init__(self, db, worker_token, job_id):
+        super().__init__(db, worker_token)
+        self.job_id = job_id
+
+    def scope(self, digest=None):
+        response = self._call("scope", {"bound_job": self.job_id, "bound_digest": digest})
+        if type(response) is not bool:
+            raise ValueError("The staff conversion decision was not confirmed")
+        return response
+
+    def settle(self, body):
+        return super().settle({**body, "bound_job": self.job_id})
 
 
 class RollingRequestLedger:

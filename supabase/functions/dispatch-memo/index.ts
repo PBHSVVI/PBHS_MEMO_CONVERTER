@@ -123,7 +123,11 @@ export default {
     const githubToken = Deno.env.get("GITHUB_TOKEN");
     const githubRepository =
       Deno.env.get("GITHUB_REPOSITORY") ?? "PBHSVVI/PBHS_MEMO_CONVERTER";
-    const githubRef = Deno.env.get("GITHUB_REF") ?? "main";
+    const { data: qualificationRef } = await ctx.supabaseAdmin.rpc("pbhs_staff_luna_qualification_ref", {
+      p_owner: visibleJob.user_id,
+    });
+    const githubRef = qualificationRef === "codex/phase-10-15-converter"
+      ? qualificationRef : Deno.env.get("GITHUB_REF") ?? "main";
     if (!githubToken) {
       await markInitialDispatchRetry(
         "DISPATCH_SERVER_NOT_CONFIGURED",

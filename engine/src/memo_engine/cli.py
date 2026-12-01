@@ -21,7 +21,7 @@ from .provider_fabric import (
 from .http import SupabaseRest
 from .openai_adapter import OpenAIInterpreter
 from .openai_credit import CreditLedger, MODEL as LUNA_MODEL
-from .luna_trial import AUTHORIZATION_ENV, LunaTrial, LunaTrialFailure, archive_previous_visual_attempt, strict_stage
+from .luna_trial import AUTHORIZATION_ENV, STAFF_TOKEN_ENV, LunaTrial, LunaTrialFailure, StaffLunaSource, archive_previous_visual_attempt, strict_stage
 from .ingestion import IngestionError, ingest_bytes, validate_source_path
 from .normalization import NormalizationError, normalize_source
 from .semantic import build_semantic_plan, interpret_semantics
@@ -291,11 +291,15 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
     try:
         openai = None
         trial_selected = os.environ.get("MEMO_LUNA_TRIAL_SELECTED") == "true"
+        staff_selected = os.environ.get("MEMO_LUNA_STAFF_SELECTED") == "true"
         trial = LunaTrial.parse(os.environ.get(AUTHORIZATION_ENV, "")) if trial_selected else None
         openai_enabled = os.environ.get("MEMO_OPENAI_ENABLED", "").strip().lower() == "true"
+        if staff_selected and (trial or not openai_enabled or admission_replay or replay_visual is not None
+                               or source_converter is not None):
+            raise LunaTrialFailure("STAFF_LUNA_ROUTE_BLOCKED", "The authorised staff conversion route is unavailable.")
         if trial and (not openai_enabled or admission_replay or replay_visual is not None):
             raise LunaTrialFailure("LUNA_TRIAL_ROUTE_BLOCKED", "The authorised Luna route is unavailable for this job.")
-        if not trial and not admission_replay and openai_enabled and source_converter is None:
+        if not trial and not staff_selected and not admission_replay and openai_enabled and source_converter is None:
             openai = OpenAIInterpreter(CreditLedger(db), os.environ, job_id=job_id)
         source_path = validate_source_path(job)
         source_bytes = db.download_object(BUCKET, source_path)
@@ -305,6 +309,19 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
         if not trial:
             db.upload_json(BUCKET, ingestion_path, ingestion)
         source = ingestion["source"]
+        if staff_selected:
+            from .luna_conversion import SourceGuidelineConverter
+            from .rolling_credit import StaffCreditRPC
+
+            if source["detected_kind"] != "pdf":
+                raise LunaTrialFailure("STAFF_LUNA_SOURCE_KIND", "The staff Luna route requires a PDF memorandum.")
+            staff_credit = strict_stage(
+                lambda: StaffCreditRPC(db, os.environ[STAFF_TOKEN_ENV], job_id), "authorization",
+            )()
+            source_converter = SourceGuidelineConverter(
+                job_id=job_id, trial=StaffLunaSource(job["user_id"], job["source_filename"], source["sha256"]),
+                credit_db=db, env=os.environ, examples=[], staff_credit=staff_credit,
+            )
         if trial and os.environ.get("MEMO_LUNA_SOURCE_CONVERSION") == "true" and source_converter is None:
             from .luna_conversion import SourceGuidelineConverter
             source_converter = SourceGuidelineConverter(
@@ -315,6 +332,10 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             if replay_visual is not None or admission_replay:
                 raise ValueError("A source conversion must use the job's own source and saved checkpoints")
             source_converter.require_source(job, source)
+            if staff_selected:
+                db.add_event(job, "staff_luna_source_bound", "ingestion", {
+                    "model": LUNA_MODEL, "provider": "openai", "fallback_enabled": False,
+                })
         if trial:
             trial.bind(db, job, source["sha256"], now=dt.datetime.now(dt.UTC))
             archive_previous_visual_attempt(db, job)
@@ -360,7 +381,9 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             },
         )
 
-        normalized = normalize_source(job, source_bytes, ingestion)
+        normalized = normalize_source(
+            job, source_bytes, ingestion, **({"require_pdf_layout": True} if staff_selected else {})
+        )
         normalized_path = f"{job['user_id']}/{job['id']}/internal/normalized.json"
         db.upload_json(BUCKET, normalized_path, normalized)
 
