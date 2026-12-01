@@ -115,6 +115,28 @@ def test_previous_next_and_skip_rotate_only_actionable_items():
     assert result["order"] == ["second", "third", "first"]
 
 
+def test_confirmed_mark_updates_defer_related_totals_until_recheck():
+    rows = [
+        {"id": "item", "category": "item_total_mismatch", "affected_id": "3.1.2"},
+        {"id": "parent", "category": "question_total_mismatch", "affected_id": "3",
+         "review_subtotal": {"difference": 4}},
+        {"id": "other", "category": "question_total_mismatch", "affected_id": "8"},
+        {"id": "total", "category": "document_total_mismatch", "affected_id": None},
+        {"id": "filing", "category": "document_metadata_source_conflict", "affected_id": None},
+    ]
+    change = {"id": "saved", "confirmation_status": "confirmed", "proposed_patch": {
+        "operation": "replace_item_content", "target_id": "3.1.2", "expected_total": 4,
+    }}
+    assert _evaluate(rows, [change])["actionable"] == ["other", "filing"]
+    assert _evaluate([rows[1], rows[3]], [change])["actionable"] == []
+    # A new mismatch remains actionable once the correction has been applied.
+    assert _evaluate([rows[1]], [{**change, "applied_at": "now"}])["actionable"] == ["parent"]
+    # Working-only edits cannot defer a whole question's mark discrepancy.
+    assert _evaluate([rows[1]], [{**change, "proposed_patch": {
+        "operation": "replace_item_content", "target_id": "3.1.2", "solution_lines": ["x=1"],
+    }}])["actionable"] == ["parent"]
+
+
 def test_marking_draft_precedes_dependent_totals_without_hiding_math_conflicts():
     rows=[
         {"id":"total","category":"item_total_mismatch","affected_id":"1.1"},
@@ -215,11 +237,11 @@ def test_recheck_is_exposed_only_after_actionable_queue_is_empty():
 
 def test_progress_uses_server_backed_staged_subtraction_and_remaining_workload():
     html = REVIEW_PAGE.read_text(encoding="utf-8")
-    assert ".eq('confirmation_status','confirmed').is('applied_at',null)" in html
+    assert "effectiveStagedCorrections(effectiveConfirmedCorrections(confirmed))" in html
     assert "loadReviewState()" in html
     assert "remaining=actionableReviewQueue(currentActive,staged,parentCompletionTargetSet(),currentProjection).length" in html
     assert "Review ${position} of ${count}" in html
-    assert "${staged.length} saved" in html
+    assert "${staged.length} confirmed, awaiting recheck · ${applied} applied" in html
     assert "total=stagedDecisionCount+count" not in html
 
 

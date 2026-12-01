@@ -8,6 +8,7 @@ import {
   type TeacherMetadata,
 } from "../_shared/teacher-metadata.ts";
 import {
+  amendReviewedFiling,
   FilingMetadataError,
   resolveFilingDispatchInput,
   type FilingMetadata,
@@ -24,7 +25,8 @@ export default {
       return Response.json({ error: "method_not_allowed" }, { status: 405 });
     }
 
-    let body: { job_id?: string; teacher_metadata?: unknown; filing_metadata?: unknown; display_name?: unknown };
+    let body: { job_id?: string; teacher_metadata?: unknown; filing_metadata?: unknown; display_name?: unknown;
+      filing_review?: { exception_id?: string; values?: unknown } };
     try {
       body = await req.json();
     } catch {
@@ -40,7 +42,7 @@ export default {
     const jobId = body.job_id;
     const { data: visibleJob, error: lookupError } = await ctx.supabase
       .from("jobs")
-      .select("id,user_id,status,stage,attempt_count,teacher_metadata,teacher_metadata_revision,teacher_metadata_updated_at,filing_contract_version,filing_metadata,display_name,dispatched_at,error_code,error_message")
+      .select("id,user_id,status,stage,attempt_count,teacher_metadata,teacher_metadata_revision,teacher_metadata_updated_at,filing_contract_version,filing_metadata,display_name,dispatched_at,error_code,error_message,updated_at")
       .eq("id", jobId)
       .maybeSingle();
     if (lookupError) {
@@ -49,6 +51,37 @@ export default {
     }
     if (!visibleJob) {
       return Response.json({ error: "job_not_found" }, { status: 404 });
+    }
+
+    const review = body.filing_review;
+    let filingAudit: Record<string, unknown> | null = null;
+    let reviewedFiling: ReturnType<typeof amendReviewedFiling> | null = null;
+    if (Object.prototype.hasOwnProperty.call(body, "filing_review")) {
+      if (!isUuid(review?.exception_id) || hasMetadata || hasFilingMetadata || hasDisplayName ||
+          visibleJob.status !== "needs_review" || visibleJob.filing_contract_version !== "1.0") {
+        return Response.json({ error: "filing_review_not_available" }, { status: 409 });
+      }
+      const { data: conflict, error: conflictError } = await ctx.supabase.from("exceptions")
+        .select("id,category,status,message,suggestions").eq("job_id", jobId).eq("id", review!.exception_id).maybeSingle();
+      if (conflictError) return Response.json({ error: "filing_review_lookup_failed" }, { status: 502 });
+      if (conflict?.category !== "document_metadata_source_conflict" || conflict.status !== "open" ||
+          conflict.message !== "The assessment cover and the saved filing details disagree.") {
+        return Response.json({ error: "filing_conflict_not_open" }, { status: 409 });
+      }
+      const { data: pending, error: pendingError } = await ctx.supabase.from("corrections")
+        .select("id").eq("job_id", jobId).eq("confirmation_status", "pending").limit(1);
+      if (pendingError) return Response.json({ error: "filing_review_lookup_failed" }, { status: 502 });
+      if (pending?.length) return Response.json({ error: "finish_pending_correction" }, { status: 409 });
+      const fields = Array.isArray(conflict.suggestions)
+        ? conflict.suggestions.flatMap((hint: any) => Array.isArray(hint?.conflicting_fields) ? hint.conflicting_fields : [])
+        : [];
+      try {
+        reviewedFiling = amendReviewedFiling(visibleJob.filing_metadata, visibleJob.display_name, review!.values, fields);
+        filingAudit = { exception_id: conflict.id, previous_values: reviewedFiling.previous, confirmed_values: reviewedFiling.selected };
+      } catch (error) {
+        const detail = error instanceof FilingMetadataError ? error.code : "invalid_payload";
+        return Response.json({ error: "invalid_filing_metadata", detail }, { status: 400 });
+      }
     }
 
     async function markInitialDispatchRetry(
@@ -114,6 +147,11 @@ export default {
         normalizedDisplayName = resolvedFiling.displayName;
         filingSource = resolvedFiling.source;
       }
+      if (reviewedFiling) {
+        normalizedFiling = reviewedFiling.metadata;
+        normalizedDisplayName = reviewedFiling.displayName;
+        filingSource = "request";
+      }
     } catch (error) {
       const detail = error instanceof FilingMetadataError ? error.code : "invalid_payload";
       await markInitialDispatchRetry("INVALID_FILING_METADATA", "Department filing details did not satisfy the dispatch contract", { detail });
@@ -135,7 +173,7 @@ export default {
       );
     }
 
-    const policy = metadataDispatchPolicy(visibleJob, hasMetadata || hasFilingMetadata);
+    const policy = metadataDispatchPolicy(visibleJob, hasMetadata || hasFilingMetadata, Boolean(reviewedFiling));
     if (!policy.allowed) {
       return Response.json(
         { error: policy.error, status: visibleJob.status, stage: visibleJob.stage },
@@ -150,7 +188,7 @@ export default {
       (hasMetadata ? 1 : 0);
     const claimValues: Record<string, unknown> = {
       status: "dispatched",
-      stage: "dispatch",
+      stage: reviewedFiling ? "phase8_filing_redispatch" : "dispatch",
       attempt_count: Number(visibleJob.attempt_count ?? 0) + 1,
       dispatched_at: now,
       updated_at: now,
@@ -167,13 +205,14 @@ export default {
       claimValues.display_name = normalizedDisplayName;
     }
 
-    const { data: claimedJob, error: claimError } = await ctx.supabaseAdmin
+    let claimQuery = ctx.supabaseAdmin
       .from("jobs")
       .update(claimValues)
       .eq("id", jobId)
       .eq("status", claimedFromStatus)
-      .eq("stage", claimedFromStage)
-      .select("id,user_id")
+      .eq("stage", claimedFromStage);
+    if (reviewedFiling) claimQuery = claimQuery.eq("updated_at", visibleJob.updated_at);
+    const { data: claimedJob, error: claimError } = await claimQuery.select("id,user_id")
       .maybeSingle();
     if (claimError) {
       await markInitialDispatchRetry(
@@ -235,7 +274,7 @@ export default {
         job_id: jobId,
         user_id: claimedJob.user_id,
         event_type: "filing_metadata_submitted",
-        stage: "upload",
+        stage: reviewedFiling ? "phase8_filing_redispatch" : "upload",
         payload: {
           schema_version: normalizedFiling.schema_version,
           subject_scope: normalizedFiling.subject_scope,
@@ -248,12 +287,13 @@ export default {
           duration: normalizedFiling.duration,
           display_name: normalizedDisplayName,
           filing_source: filingSource,
+          ...(filingAudit ? { filing_review: filingAudit } : {}),
         },
       });
       if (filingEventError) {
         await ctx.supabaseAdmin.from("jobs").update({
           status: claimedFromStatus,
-          stage: "dispatch_retry",
+          stage: reviewedFiling ? claimedFromStage : "dispatch_retry",
           attempt_count: Number(visibleJob.attempt_count ?? 0),
           filing_metadata: visibleJob.filing_metadata,
           display_name: visibleJob.display_name,
@@ -283,7 +323,7 @@ export default {
           inputs: { job_id: jobId },
         }),
       },
-    );
+    ).catch(() => new Response(null, { status: 503 }));
 
     if (!dispatch.ok) {
       const failureTime = new Date().toISOString();

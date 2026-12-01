@@ -141,3 +141,41 @@ export function resolveFilingDispatchInput(input: FilingDispatchInput): {
     source: "stored",
   };
 }
+
+export function amendReviewedFiling(
+  stored: unknown, displayName: unknown, values: unknown, conflictingFields: unknown[],
+) {
+  const before = normalizeFilingMetadata(stored);
+  const selected = record(values, "filing_review.values");
+  const editable = new Set(["grade_label", "year", "paper", "duration_minutes"]);
+  const fields = Object.keys(selected);
+  if (!fields.length || fields.some(field => !editable.has(field) || !conflictingFields.includes(field))) {
+    throw new FilingMetadataError("invalid_filing_review_fields", "Choose only the fields shown in the filing review");
+  }
+  const metadata = { ...before };
+  let name = normalizeDisplayName(displayName);
+  const previous: Record<string, number | null> = {};
+  for (const field of fields) {
+    const value = selected[field];
+    if (typeof value !== "number" || !Number.isInteger(value)) {
+      throw new FilingMetadataError("invalid_filing_review_value", "Filing review values must be whole numbers");
+    }
+    if (field === "grade_label") {
+      previous[field] = before.form;
+      metadata.form = value;
+      name = name.replace(new RegExp(`^Form ${before.form}\\b`, "i"), `Form ${value}`);
+    } else if (field === "year") {
+      previous[field] = before.year;
+      metadata.year = value;
+      name = name.replace(new RegExp(`\\b${before.year}$`), String(value));
+    } else if (field === "paper") {
+      previous[field] = before.paper.value;
+      metadata.paper = { ...before.paper, value };
+      name = name.replace(new RegExp(`\\bPaper ${before.paper.value}\\b`, "i"), `Paper ${value}`);
+    } else {
+      previous[field] = before.duration.duration_minutes;
+      metadata.duration = { value, unit: "minutes", duration_minutes: value };
+    }
+  }
+  return { metadata: normalizeFilingMetadata(metadata), displayName: normalizeDisplayName(name), previous, selected };
+}

@@ -270,3 +270,13 @@ def test_source_diagram_correction_requires_owned_bounds_and_preserves_working()
     working, figure = _content_segments(result["questions"][0], [])
     assert working["text"] == "y=5" and figure["figure"]["rendered_asset_ref"] == path
     assert not build_semantic_plan(result)[1]
+
+
+def test_filing_recheck_refuses_to_infer_on_missing_saved_evidence():
+    from engine.src.memo_engine.luna_trial import LunaTrialFailure
+
+    converter = object.__new__(SourceGuidelineConverter)
+    converter.saved_only = True
+    with pytest.raises(LunaTrialFailure, match="no new inference") as exc:
+        converter._cached_request("key", "primary", "prompt", {}, (), lambda _: None, None)
+    assert exc.value.code == "STAFF_FILING_RECHECK_EVIDENCE_MISSING"

@@ -163,7 +163,7 @@ button{border:1px solid transparent;margin:2px;transition:background-color .15s 
     </details>
     </details>
 
-    <div id="batchPanel" class="batchPanel hide"><b id="stagedCount">Your saved changes are ready.</b><div id="batchHint" class="muted">Continue reviewing. The memo will be rechecked after the final decision.</div><button id="applyBatch" class="confirm hide">Recheck memo</button></div>
+    <div id="batchPanel" class="batchPanel hide"><b id="stagedCount">Confirmed changes</b><div id="batchHint" class="muted"></div><button id="applyBatch" class="confirm hide">Recheck memo</button></div>
 
     <div id="choices" class="choices">
       <div class="reviewOrderLabel">3 · Suggested interpretation / discrepancy</div>
@@ -433,7 +433,7 @@ function specFor(ex){
 }
 
 async function currentJob(signal){
- const query=sb.from('jobs').select('id,user_id,status,stage,engine_version,error_code,error_message,review_required,attempt_count,source_path,source_filename,source_mime,started_at,updated_at').eq('id',jobId);
+ const query=sb.from('jobs').select('id,user_id,status,stage,engine_version,error_code,error_message,review_required,attempt_count,source_path,source_filename,source_mime,filing_contract_version,filing_metadata,started_at,updated_at').eq('id',jobId);
  const r=await (signal?query.abortSignal(signal):query).single();
  if(r.error)throw r.error;
  currentJobData=r.data;
@@ -757,6 +757,19 @@ function waitsForSavedNumbering(item,list,targets){
  return evidence.length>0&&evidence.every(s=>Number(s.page??s.source_page)===pending[0].source_page
   &&s.rendered_asset_ref===pending[0].rendered_asset_ref);
 }
+function waitsForConfirmedMarkChanges(item,staged,projection){
+ const category=item?.category;
+ if(!['question_total_mismatch','document_total_mismatch','subtotal_sum_unexpected'].includes(category))return false;
+ const markChanges=effectiveStagedCorrections(staged).filter(row=>{
+  const patch=row.proposed_patch||row.patch||row;
+  return (patch.allocations?.length||patch.mark_points?.length||Number.isInteger(patch.expected_total)
+   ||Number.isInteger(patch.printed_marks))&&correctionTargetKeys(row,projection).length>0;
+ });
+ const id=normalizedQuestionId(item.affected_id);
+ return category==='question_total_mismatch'
+  ? !!id&&stagedQuestionIds(markChanges).some(q=>q===id||isDescendantId(q,id))
+  : markChanges.length>0;
+}
 function actionableReviewQueue(list,staged=[],parentDone=new Set(),projection=null){
  const rows=Array.isArray(list)?list:[];
  const converterChecks=new Set(rows.filter(item=>item?.category==='source_guideline_unverified').map(item=>String(item.affected_id||'')));
@@ -770,7 +783,8 @@ function actionableReviewQueue(list,staged=[],parentDone=new Set(),projection=nu
   return true;
  }),targets=stagedTargetSet(staged,projection);
  const unstaged=source.filter(item=>!exceptionCoveredByTargets(item,targets)
-  &&!waitsForSavedNumbering(item,source,targets)&&!parentDone.has(exceptionTargetKey(item)));
+  &&!waitsForSavedNumbering(item,source,targets)
+  &&!waitsForConfirmedMarkChanges(item,staged,projection)&&!parentDone.has(exceptionTargetKey(item)));
  const ordered=unstaged.filter(item=>!isDependent(item,unstaged,staged,targets)).sort(compareReviewItems);
  return [...new Map(groupRelatedReviewDecisions(ordered).map(item=>[logicalReviewKey(item),item])).values()];
 }
@@ -936,15 +950,26 @@ function sourceBlockFor(ex,structure){
  return matches.length===1&&Number.isInteger(matches[0].source_block_index)?matches[0].source_block_index:null;
 }
 function majorQuestionId(value){const match=String(value||'').match(/^\d+/);return match?match[0]:''}
-async function stagedCorrections(){let query=sb.from('corrections').select('id,exception_id,display_text,proposed_patch,confirmation_status,confirmed_at,applied_at').eq('job_id',jobId).eq('confirmation_status','confirmed').is('applied_at',null).order('confirmed_at',{ascending:true});if(currentJobData?.started_at)query=query.gte('confirmed_at',currentJobData.started_at);const r=await query;if(r.error)throw r.error;return effectiveStagedCorrections(r.data||[])}
 async function confirmedCorrectionHistory(){const r=await sb.from('corrections').select('id,exception_id,display_text,proposed_patch,confirmation_status,confirmed_at,applied_at').eq('job_id',jobId).eq('confirmation_status','confirmed').order('confirmed_at',{ascending:true});if(r.error)throw r.error;return r.data||[]}
-async function loadReviewState(){const [active,staged,confirmed,structure]=await Promise.all([activeExceptions(),stagedCorrections(),confirmedCorrectionHistory(),ensureStructure()]);
+async function loadReviewState(){const [active,confirmed,structure]=await Promise.all([activeExceptions(),confirmedCorrectionHistory(),ensureStructure()]);
+ const staged=effectiveStagedCorrections(effectiveConfirmedCorrections(confirmed));
  currentStaged=staged;currentConfirmed=confirmed;
  currentProjection=projectQuestionOccurrences(structure,confirmed);
  currentActive=projectReviewExceptions(active,structure,currentProjection,staged,confirmed);
  refreshReviewQueue(currentActive,staged);
  return {active:currentActive,staged,confirmed}}
-async function updateBatchPanel(staged=currentStaged){const panel=$('#batchPanel'),remaining=actionableReviewQueue(currentActive,staged,parentCompletionTargetSet(),currentProjection).length,stale=currentActive.filter(item=>item?.visual_review_state==='stale_historical').length,ready=staged.length>0&&remaining===0;panel.classList.toggle('hide',!ready);const applied=effectiveConfirmedCorrections(currentConfirmed).filter(row=>row.applied_at).length;$('#savedProgress').textContent=applied?`${staged.length} saved · ${applied} applied`:`${staged.length} saved`;$('#stagedCount').textContent=staged.length===1?'1 change saved':`${staged.length} changes saved`;const staleNote=stale?` ${stale} historical visual item${stale===1?' is':'s are'} retained for audit and require no teacher decision.`:'';$('#batchHint').textContent=(ready?'All current decisions are saved. Recheck the memo once to apply them together.':`Continue reviewing — ${remaining} decision${remaining===1?'':'s'} remaining.`)+staleNote;$('#applyBatch').classList.toggle('hide',!ready);return staged}
+async function updateBatchPanel(staged=currentStaged){
+ const remaining=actionableReviewQueue(currentActive,staged,parentCompletionTargetSet(),currentProjection).length;
+ const ready=staged.length>0&&remaining===0;
+ const applied=effectiveConfirmedCorrections(currentConfirmed).filter(row=>row.applied_at).length;
+ $('#batchPanel').classList.toggle('hide',!staged.length);
+ $('#savedProgress').textContent=`${staged.length} confirmed, awaiting recheck · ${applied} applied`;
+ $('#stagedCount').textContent=`${staged.length} confirmed change${staged.length===1?'':'s'} awaiting recheck`;
+ $('#batchHint').textContent=ready?'Recheck the memo to apply these changes and recalculate the totals.':
+  `Saved and confirmed. Finish ${remaining} remaining decision${remaining===1?'':'s'} to recheck.`;
+ $('#applyBatch').classList.toggle('hide',!ready);
+ return staged;
+}
 // BEGIN CHILD REPAIR MODEL
 function childSuspicionReasons(rows,row,parentDifference){
  const reasons=[],id=String(row?.question_id||''),ids=new Set(rows.map(item=>String(item?.question_id||''))),descendants=rows.filter(item=>String(item?.question_id||'').startsWith(id+'.')).map(item=>String(item.question_id)),missingFirst=descendants.some(value=>value.startsWith(id+'.2'))&&!ids.has(id+'.1');
@@ -1764,6 +1789,54 @@ function revealReviewControl(element,block='nearest'){
  if(block==='start'||inner.top<outer.top+padding) pane.scrollTop+=inner.top-outer.top-padding;
  else if(inner.bottom>outer.bottom-padding) pane.scrollTop+=Math.min(inner.bottom-outer.bottom+padding,inner.top-outer.top-padding);
 }
+async function renderFilingReview(ex){
+ const job=currentJobData;
+ if(ex.category!=='document_metadata_source_conflict'||job?.filing_contract_version!=='1.0'
+    ||ex.message!=='The assessment cover and the saved filing details disagree.')return false;
+ const canonical=await jsonFile(`${user.id}/${jobId}/internal/canonical.json`),filing=job.filing_metadata||{};
+ const source=canonical.document_metadata||{},audit=canonical.audit?.metadata_resolution;
+ const form=value=>{
+  const match=String(value||'').match(/^(FORM|GRADE) (\d+)$/i);
+  return match?Number(match[2])-(match[1].toUpperCase()==='GRADE'?7:0):null;
+ };
+ const fields={
+  grade_label:{label:'Form',saved:filing.form,recognised:form(source.grade_label),min:1,max:5,display:value=>`Form ${value}`},
+  paper:{label:'Paper',saved:filing.paper?.value,recognised:Number(String(source.paper||'').match(/^PAPER ([12])$/i)?.[1]),min:1,max:2,display:value=>`Paper ${value}`},
+  year:{label:'Year',saved:filing.year,recognised:source.year,min:new Date().getUTCFullYear()-10,max:new Date().getUTCFullYear()+1,display:String},
+  duration_minutes:{label:'Duration',saved:filing.duration?.duration_minutes,recognised:source.duration_minutes,min:1,max:720,display:value=>`${value} minutes`},
+ };
+ const indicated=new Set((ex.suggestions||[]).flatMap(hint=>hint.conflicting_fields||[]));
+ const entries=Object.entries(fields).filter(([field,info])=>indicated.has(field)&&audit?.filing_conflicts?.includes(field)
+  &&Number.isInteger(info.recognised)&&info.recognised>=info.min&&info.recognised<=info.max);
+ if(!entries.length)return false;
+ const card=$('#decisionCard');
+ $('#stepTitle').textContent='Check the filing details';
+ $('#exceptionBox').textContent='The details selected during upload differ from the original memo.';
+ $('#explain').textContent='Check the first page of the original memo and confirm the correct filing details.';
+ $('#advancedReview').classList.add('hide');
+ card.classList.remove('hide');
+ card.innerHTML=`<h3>Correct filing details</h3><form id="filingReviewForm">${entries.map(([field,info])=>`
+   <div class="contentPreview"><b>${esc(info.label)}</b><p>Selected during upload: <b>${esc(info.saved==null?'Not entered':info.display(info.saved))}</b><br>
+   Recognised from the memo: <b>${esc(info.display(info.recognised))}</b><br>
+   Recommended correction: <b>${esc(info.display(info.recognised))}</b></p>
+   <label>Correct ${esc(info.label.toLowerCase())}
+   ${field==='grade_label'||field==='paper'?`<select name="${field}">${Array.from({length:info.max-info.min+1},(_,i)=>i+info.min).map(value=>`<option value="${value}" ${info.recognised===value?'selected':''}>${esc(info.display(value))}</option>`).join('')}</select>`:
+   `<input name="${field}" type="number" min="${info.min}" max="${info.max}" step="1" required value="${info.recognised}">`}</label></div>`).join('')}
+   <p>The recheck also applies any confirmed mathematical changes and recalculates the totals.</p>
+   <button id="confirmFilingReview" class="confirm" type="submit">Confirm filing and recheck</button></form>`;
+ card.querySelector('form').onsubmit=async event=>{
+  event.preventDefault();const button=$('#confirmFilingReview');
+  if(button.disabled)return;
+  const values=Object.fromEntries([...new FormData(event.currentTarget)].map(([name,value])=>[name,Number(value)]));
+  button.disabled=true;
+  try{
+   const result=await invoke('dispatch-memo',{job_id:jobId,filing_review:{exception_id:ex.id,values}});
+   log('FILING REVIEW DISPATCHED',result);
+   processingStartedAt=Date.now();updateProcessingPanel({status:'dispatched',stage:'phase8_filing_redispatch'});monitorProcessing();
+  }catch(error){log('FILING REVIEW ERROR',{message:error.message});status('The filing recheck could not start. '+error.message,'error');button.disabled=false}
+ };
+ return true;
+}
 async function showException(ex){
  const structure=await ensureStructure();
  if(!Object.hasOwn(ex,'review_occurrence')){
@@ -1780,8 +1853,11 @@ async function showException(ex){
  $('#choices').classList.add('hide');$('#decisionCard').classList.toggle('hide',recovered);
  $('.reviewAction').classList.remove('show-legacy-tools');$('#advancedReview').open=false;
  $('#proposalPanel').classList.add('hide');
- if(!recovered)renderTeacherDecision(ex,structure,await ensureNormalized());
- await renderQuestionWorkspace(ex);await updateBatchPanel();
+ const filing=!recovered&&await renderFilingReview(ex);
+ if(!recovered&&!filing)renderTeacherDecision(ex,structure,await ensureNormalized());
+ if(filing)$('#questionWorkspace').classList.add('hide');
+ else await renderQuestionWorkspace(ex);
+ await updateBatchPanel();
  $('#review').classList.remove('hide');$('#processingPanel').classList.add('hide');$('#authPanel').classList.remove('hide');
  $('.reviewAction').scrollTop=0;
  renderQueueNavigation();

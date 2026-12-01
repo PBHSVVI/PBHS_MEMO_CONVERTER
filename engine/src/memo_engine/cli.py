@@ -272,6 +272,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
     if job["status"] != "dispatched":
         raise RuntimeError(f"Job is not dispatchable from state {job['status']!r}")
 
+    filing_recheck = job.get("stage") == "phase8_filing_redispatch"
     started_at = utc_now()
     job = db.patch_job(
         job_id,
@@ -320,7 +321,7 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             )()
             source_converter = SourceGuidelineConverter(
                 job_id=job_id, trial=StaffLunaSource(job["user_id"], job["source_filename"], source["sha256"]),
-                credit_db=db, env=os.environ, examples=[], staff_credit=staff_credit,
+                credit_db=db, env=os.environ, examples=[], staff_credit=staff_credit, saved_only=filing_recheck,
             )
         if trial and os.environ.get("MEMO_LUNA_SOURCE_CONVERSION") == "true" and source_converter is None:
             from .luna_conversion import SourceGuidelineConverter
@@ -590,6 +591,8 @@ def run_job(job_id: str, *, replay_visual: dict[str, Any] | None = None,
             db.add_event(job, "luna_source_guidelines_complete", "structure", {
                 "verified_items": sum(item["admitted"] for item in source_admission.values()),
                 "considered_items": len(source_admission),
+                **({"saved_responses_reused": source_converter.reused_requests,
+                    "new_inference_requests": 0} if filing_recheck and staff_selected else {}),
             })
         elif visual.get("evidence"):
             marking_path=f"{job['user_id']}/{job_id}/internal/marking_interpretation.json"

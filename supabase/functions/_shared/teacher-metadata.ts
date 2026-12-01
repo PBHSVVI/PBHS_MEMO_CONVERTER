@@ -189,7 +189,9 @@ type DispatchPolicy =
 export function metadataDispatchPolicy(
   job: DispatchJob,
   hasMetadata: boolean,
+  reviewedFiling = false,
 ): DispatchPolicy {
+  if (reviewedFiling && job.status === "needs_review") return { allowed: true, mode: "review_resume" };
   if (hasMetadata) {
     if (job.status === "queued") return { allowed: true, mode: "initial" };
     if (

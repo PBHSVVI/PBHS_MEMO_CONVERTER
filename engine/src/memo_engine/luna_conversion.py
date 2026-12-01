@@ -277,11 +277,13 @@ def _review_assets(question, asset, questions, source, store_crop):
 
 
 class SourceGuidelineConverter:
-    def __init__(self, *, job_id, trial, credit_db, env, examples, staff_credit=None):
+    def __init__(self, *, job_id, trial, credit_db, env, examples, staff_credit=None, saved_only=False):
         if credit_db.base != PBHS_URL or len(packed(examples).encode()) > 12_000:
             raise ValueError("Invalid scoped source conversion configuration")
         self.job_id, self.trial, self.db, self.env, self.examples = job_id, trial, credit_db, env, examples
         self.staff_credit = staff_credit
+        self.saved_only = saved_only
+        self.reused_requests = 0
 
     def require_source(self, job, source):
         if getattr(self, "staff_credit", None) is not None:
@@ -323,11 +325,16 @@ class SourceGuidelineConverter:
         if saved:
             if saved["identity"] != identity:
                 raise ValueError("Saved source interpretation does not match this request")
+            self.reused_requests = getattr(self, "reused_requests", 0) + 1
             if saved.get("response_error") in RECOVERABLE_RESPONSE_ERRORS:
                 error = ProviderError(saved["response_error"], "The saved source response was incomplete.")
                 error.partial_source_results = saved.get("partial_response", {})
                 raise error
             return saved["response"]
+        if getattr(self, "saved_only", False):
+            raise LunaTrialFailure("STAFF_FILING_RECHECK_EVIDENCE_MISSING",
+                                   "Saved interpretation evidence is incomplete. The filing recheck made no new inference request.",
+                                   "source_guidelines")
         try:
             response = self._ask(key=key, stage=stage, prompt=prompt, schema=schema, images=images, save=save)
         except ProviderError as error:
