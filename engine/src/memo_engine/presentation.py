@@ -18,6 +18,12 @@ _SUBSTITUTION = re.compile(rf"^\s*({_VARIABLE})\s*=\s*({_SIGNED})\s*\(\s*({_SIGN
 _BARE_NUMBER = re.compile(rf"^{_SIGNED}$")
 _DECIMAL_DOT = re.compile(r"(?<![\d.,])(\d+)\.(\d+)(?![\d.,])")
 _WHOLE_FRACTION = re.compile(r"^(\d+|\([\d+ -]+\))\s*/\s*(\d+)$")
+_PRINTABLE_NOTE = re.compile(
+    r"^(?:(?:only\s+|do not\s+)?(?:award|accept|allow|deduct|withhold|reject|ignore)\b"
+    r"|(?:no (?:marks?|penalty)|any (?:valid|equivalent) (?:answer|method)|alternative method)\b"
+    r"|(?:if|when|provided|for)\b[^.!?]*\b(?:award|accept|allow|deduct|withhold|reject)\b)",
+    re.IGNORECASE,
+)
 
 
 def decimal_comma(latex: str) -> str:
@@ -53,6 +59,16 @@ def _formula_number(value: str) -> Decimal:
 
 def _math(block: dict) -> str:
     return str((block.get("math") or {}).get("canonical_latex") or "").strip()
+
+
+def _wrap_as_prose(block: dict, *, shared_context: bool = False) -> None:
+    source = str((block.get("math") or {}).get("source_text") or "").strip()
+    is_note = source.startswith("Note — ")
+    is_sentence = (shared_context and re.match(r"^[A-Z][a-z]+\s", source)
+                   and len(re.findall(r"\b[a-z]{2,}\b", source[:80])) >= 4)
+    if is_note or is_sentence:
+        block.update(type="note" if is_note else "prose", text=source)
+        block.pop("math", None)
 
 
 def _display_expression(block: dict, latex: str) -> None:
@@ -121,7 +137,12 @@ def _assemble_working(branch: dict) -> None:
             "duplicate_visual_evidence_ids", []
         )
     }
+    figure_ids = {(block.get("figure") or {}).get("asset_id") for block in blocks if block.get("type") == "figure"}
     for block in blocks:
+        duplicate_figure = block.get("display_duplicate_of_figure")
+        if duplicate_figure and duplicate_figure in figure_ids:
+            continue
+        _wrap_as_prose(block)
         evidence = set(block.get("visual_evidence_ids") or [])
         if block.get("type") == "prose" and evidence and evidence <= duplicates:
             continue
@@ -151,10 +172,31 @@ def present_memo(canonical: dict) -> dict:
     def visit(items: list[dict]) -> None:
         _substitution_symbols(items)
         for item in items:
+            if item.get("children"):
+                context = item.get("context_blocks") or []
+                # A source instruction pointing to an absent sketch does not
+                # form part of the displayed working. Keep captured figures.
+                has_figure = any(block.get("type") == "figure" for block in context)
+                item["context_blocks"] = [block for block in context if has_figure or not re.match(
+                    r"(?i)^(?:sketched|drawn|shown)\s+(?:above|below)\b",
+                    str((block.get("math") or {}).get("source_text") or block.get("text") or ""),
+                )]
+                for block in item["context_blocks"]:
+                    _wrap_as_prose(block, shared_context=True)
             for branch in item.get("alternatives", []):
+                if item.get("primary_source_proof"):
+                    branch["blocks"] = [block for block in branch.get("blocks", []) if not _audit_observation(block)]
                 _assemble_working(branch)
             visit(item.get("children", []))
 
     for question in memo.get("questions", []):
         visit(question.get("items", []))
     return memo
+
+
+def _audit_observation(block: dict) -> bool:
+    """The source interpreter's observation segments are evidence, not working."""
+    if block.get("source_content_role") != "visual_answer" or not block.get("visual_evidence_ids"):
+        return False
+    text = str(block.get("text") or (block.get("math") or {}).get("source_text") or "").strip()
+    return text.startswith("Note — ") and not _PRINTABLE_NOTE.match(text.removeprefix("Note — "))

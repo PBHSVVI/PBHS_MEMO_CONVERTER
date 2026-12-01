@@ -73,7 +73,7 @@ def verification_schema() -> dict[str, Any]:
 
 
 def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[str], *,
-                       crop_ids: set[str], diagram_ids: set[str], figure_ids: set[str]) -> dict:
+                       crop_ids: set[str], diagram_ids: set[str], figure_ids: set[str], strict_spans: bool = False) -> dict:
     total = question.get("printed_marks")
     reasons = set()
     branches = _split_alternative_segments(question.get("visual_solution_segments", []))
@@ -100,14 +100,20 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
         spatial = steps & diagram_ids
         wrong_branch = steps - branch_steps.get(branch, set()) if len(branches) > 1 else set()
         duplicates = set()
+        referenced_units = 0
         for step in steps:
-            key = branch, code, step
-            for previous_steps in used.setdefault(key, []):
+            key = branch, None if strict_spans else code, step
+            spans = [entry["range"] for entry in criterion.get("source_award_spans", {}).get(step, [])]
+            referenced_units += max(1, len(spans))
+            for previous_steps, previous_spans in used.setdefault(key, []):
                 # A preserved figure may anchor more than one award. Each
-                # award still needs its own distinct step or the figure alone.
-                if step not in figure_ids or steps == previous_steps:
+                # award still needs distinct evidence. The editor can identify
+                # two disjoint source spans on the same observation.
+                distinct_spans = spans and previous_spans and all(
+                    left[1] <= right[0] or right[1] <= left[0] for left in spans for right in previous_spans)
+                if not distinct_spans and (strict_spans or step not in figure_ids or steps == previous_steps):
                     duplicates.add(step)
-            used[key].append(steps)
+            used[key].append((steps, spans))
         if not steps or len(links) != len(steps) or invalid:
             reasons.add("invalid_solution_links")
         if outside:
@@ -124,6 +130,8 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
             reasons.add("invalid_mark_count")
         else:
             branch_totals[branch] += count
+            if strict_spans and criterion["category"] != "explicit" and count > referenced_units:
+                reasons.add("grouped_awards_need_distinct_evidence")
         criteria.append({"criterion_id": identifier, "category": criterion.get("category"),
                          "alternative": branch, "solution_evidence_ids": sorted(steps),
                          "invalid_links": sorted(invalid), "outside_verified_crop": sorted(outside),
@@ -140,6 +148,38 @@ def _scheme_diagnostic(question: dict, selected: list[dict], solution_ids: set[s
 def _eligible_scheme(question: dict, selected: list[dict], solution_ids: set[str]) -> bool:
     return not _scheme_diagnostic(question, selected, solution_ids, crop_ids=solution_ids,
                                   diagram_ids=set(), figure_ids=set())["reasons"]
+
+
+def _bind_editor_alternatives(question: dict, points: list[dict]) -> list[dict]:
+    """Resolve a provider branch namespace only when owned source links prove a bijection."""
+    branches = _split_alternative_segments(question.get("visual_solution_segments", []))
+    provider_branches = {point["alternative"] for point in points}
+    if len(branches) < 2 or len(provider_branches) != len(branches) or provider_branches == set(range(len(branches))):
+        return points
+    source_ids = [
+        {segment.get("interpretation_evidence_id") or segment.get("evidence_id") for segment in branch}
+        for branch in branches
+    ]
+    mapping = {}
+    for provider in provider_branches:
+        group = [point for point in points if point["alternative"] == provider]
+        links = {link for point in group for link in point["solution_evidence_ids"]}
+        owner = [index for index, ids in enumerate(source_ids) if links and links <= ids]
+        if len(owner) != 1 or any(point["category"] == "explicit" and provider != owner[0] for point in group):
+            return points
+        mapping[provider] = owner[0]
+    if len(set(mapping.values())) != len(branches):
+        return points
+    rebound = []
+    for point in points:
+        alternative = mapping[point["alternative"]]
+        if alternative == point["alternative"]:
+            rebound.append(point)
+        else:
+            updated = {**point, "alternative": alternative}
+            updated["criterion_id"] = _id({key: value for key, value in updated.items() if key != "criterion_id"})
+            rebound.append(updated)
+    return rebound
 
 
 def _legacy_selection(draft: dict, outcome: dict) -> list[dict]:
@@ -211,7 +251,9 @@ def _with_repairs(draft: dict, outcome: dict) -> dict | None:
 
 def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
                      load_crop: Callable[[str], bytes], verifier: Callable | None,
-                     cached: dict | None = None, checkpoint: Callable | None = None) -> dict:
+                     cached: dict | None = None, checkpoint: Callable | None = None,
+                     max_calls: int = MAX_VERIFICATION_CALLS, max_repairs: int = MAX_REPAIRS,
+                     editor: Callable | None = None) -> dict:
     """Admit constructed marks only after a separate image-based QA pass."""
     cached_by_key = (cached or {}).get("items", {}) if (cached or {}).get("version") == VERSION else {}
     audit = {"version": VERSION, "items": {}, "summary": {}}
@@ -230,7 +272,9 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         page = question.get("source_page")
         source_offset = question.get("source_character_offset")
         observations = [e for e in visual["evidence"] if e.get("effective") is True and e.get("page") == page
-                        and str(e.get("owned_question_ref") or e.get("question_ref")) == qid]
+                        and str(e.get("owned_question_ref") or e.get("question_ref")) == qid
+                        and (not question.get("source_region_asset")
+                             or e.get("rendered_asset_ref") == question["source_region_asset"])]
         segments = question.get("visual_solution_segments", [])
         linked_ids = {s.get("interpretation_evidence_id") for s in segments}
         linked_ids.update(s.get("evidence_id") for s in segments)
@@ -271,7 +315,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
 
             def assess(packet):
                 nonlocal provider_unavailable
-                if summaries["verification_attempts"] >= MAX_VERIFICATION_CALLS:
+                if summaries["verification_attempts"] >= max_calls:
                     return {"decision": "insufficient", "reason": "The bounded source verification pass is complete."}
                 summaries["verification_attempts"] += 1
                 try:
@@ -288,7 +332,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
             if "verification" not in record:
                 record["verification"] = assess(draft)
             first = record["verification"]
-            if first["decision"] == "repairable" and verifier and summaries["repair_attempts"] < MAX_REPAIRS:
+            if first["decision"] == "repairable" and verifier and summaries["repair_attempts"] < max_repairs:
                 changed = _with_repairs(draft, first)
                 if changed:
                     summaries["repair_attempts"] += 1
@@ -346,6 +390,11 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
             structure["exceptions"] = [e for e in structure["exceptions"] if not (
                 e.get("category") == "essential_visual_preservation_required" and e.get("affected_id") == qid
                 and any(s.get("rendered_asset_ref") == ref for s in e.get("suggestions", [])))]
+        source_alternatives = verified_source and len({point["alternative"] for point in selected}) > 1
+        if source_alternatives:
+            changed_count = _apply_working(question, revised, observations, solution_ids & available_in_crop,
+                                           audit_key, preserve_source_alternatives=True)
+            summaries["repaired_readings"] += changed_count
         spatial_ids = {identifier for group in question.get("spatial_visual_groups", []) if group.get("reliable")
                        for identifier in group.get("visual_evidence_ids", [])}
         diagrams = {e["evidence_id"] for e in observations if e.get("kind") == "diagram_entry"}
@@ -355,14 +404,50 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         scheme = _scheme_diagnostic(question, selected, solution_ids, crop_ids=available_in_crop,
                                     diagram_ids=diagrams, figure_ids=spatial_ids - uncertain_diagram_ids)
         verified = not rejection_reasons and not scheme["reasons"]
+        admission_outcome = outcome
+        if editor and not verified and not source_blocker and not question.get("content_override"):
+            recovery = editor(draft, record, ref, audit_key)
+            if recovery:
+                revised_candidate, proposal, proposed_points, editor_reasons = recovery
+                candidate = copy.deepcopy(question)
+                alternatives = len({p["alternative"] for p in proposed_points}) > 1
+                _apply_working(candidate, revised_candidate, observations, solution_ids & available_in_crop,
+                               audit_key, preserve_source_alternatives=alternatives)
+                proposed_points = _bind_editor_alternatives(candidate, proposed_points)
+                editor_scheme = _scheme_diagnostic(
+                    candidate, proposed_points, solution_ids, crop_ids=available_in_crop, diagram_ids=diagrams,
+                    figure_ids=spatial_ids - uncertain_diagram_ids, strict_spans=True,
+                )
+                if pending_instructions:
+                    editor_reasons.append("source_instruction_unresolved")
+                preserved = already_accepted <= {point["criterion_id"] for point in proposed_points}
+                if not preserved:
+                    editor_reasons.append("explicit_points_not_preserved")
+                verified = not editor_reasons and not editor_scheme["reasons"]
+                record["editor"] = {
+                    "outcome": proposal, "candidate": revised_candidate, "admitted": verified,
+                    "rejection_reasons": editor_reasons + editor_scheme["reasons"], "scheme": editor_scheme,
+                }
+                if verified:
+                    selection_mode = "source_grounded_editor"
+                    selected, scheme, rejection_reasons = proposed_points, editor_scheme, []
+                    selected_ids = {point["criterion_id"] for point in selected}
+                    verified_source = True
+                    revised, source_alternatives = revised_candidate, alternatives
+                    admission_outcome = proposal
+                    question["visual_solution_segments"] = candidate["visual_solution_segments"]
+                    summaries["editor_verified_questions"] += 1
+                else:
+                    summaries.update({f"rejection_{code}": 1 for code in record["editor"]["rejection_reasons"]})
         partial = []
         if not rejection_reasons and scheme["reasons"] == ["unavailable_spatial_evidence"] and set(scheme["branch_totals"]) == {0}:
             partial = [p for p, diagnostic in zip(selected, scheme["criteria"])
                        if not diagnostic["unavailable_spatial_links"]]
         admitted = selected if verified else partial
         record["admission"] = {
-            "provider_decision": outcome.get("decision"), "checks": {check: checks.get(check) for check in CHECKS},
-            "ambiguities_resolved": outcome.get("ambiguities_resolved"), "selection_mode": selection_mode,
+            "provider_decision": admission_outcome.get("decision"),
+            "checks": {check: (admission_outcome.get("checks") or {}).get(check) for check in CHECKS},
+            "ambiguities_resolved": admission_outcome.get("ambiguities_resolved"), "selection_mode": selection_mode,
             "selected_ids": [{"id": key, "resolves_as_criterion": key in by_id,
                               "resolves_as_solution_evidence": key in solution_ids} for key in wanted],
             "explicit_points_preserved": already_accepted <= selected_ids,
@@ -380,7 +465,7 @@ def verify_guideline(structure: dict, normalized: dict, visual: dict, *,
         record.update({"question_id": qid, "page": page, "source_crop_digest": assets.get(ref, {}).get("sha256"),
                        "source_block_index": question.get("source_block_index"), "source_offset": source_offset,
                        "accepted": bool(verified), "verified_constructed_count": 0})
-        if verified_source:
+        if verified_source and not source_alternatives:
             changed_count = _apply_working(question, revised, observations, solution_ids & available_in_crop, audit_key)
             summaries["repaired_readings"] += changed_count
         if admitted:
@@ -465,7 +550,8 @@ def _apply_verified(question: dict, interpretation: dict, selected: list[dict], 
     question["computed_shorthand_marks"] = max(totals.values(), default=0)
 
 
-def _apply_working(question: dict, draft: dict, observations: list[dict], available: set[str], audit_key: str) -> int:
+def _apply_working(question: dict, draft: dict, observations: list[dict], available: set[str], audit_key: str,
+                   *, preserve_source_alternatives: bool = False) -> int:
     revised = {e["evidence_id"]: e for e in draft["observations"]}
     segments = question.setdefault("visual_solution_segments", [])
     by_id = {s.get("interpretation_evidence_id") or s.get("evidence_id"): s for s in segments}
@@ -476,6 +562,9 @@ def _apply_working(question: dict, draft: dict, observations: list[dict], availa
             continue
         row = revised[identifier]
         segment = by_id.get(identifier)
+        source_alternative_start = preserve_source_alternatives and bool(
+            re.match(r"(?i)^\s*OR\b", source.get("transcription") or "")
+        )
         if segment is None:
             if source["kind"] not in {"answer", "answer_working"} or not row.get("transcription"):
                 continue
@@ -485,14 +574,22 @@ def _apply_working(question: dict, draft: dict, observations: list[dict], availa
             segments.append(segment)
         elif row["transcription"] == segment.get("raw_transcription") and (
                 row.get("normalized_math") == source.get("normalized_math")):
+            if source_alternative_start:
+                segment["source_alternative_start"] = True
             continue
+        text = row["transcription"]
+        if source_alternative_start:
+            text = re.sub(r"(?i)^\s*OR\b\s*", "", text)
+            segment["source_alternative_start"] = True
         math, issue = normalize_visual_math(row.get("normalized_math"))
         if issue:
             math = None
-        segment.update({"raw_transcription": row["transcription"], "text": math or row["transcription"],
+        segment.update({"raw_transcription": row["transcription"], "text": math or text,
                         "canonical_latex": math, "interpretation_evidence_id": identifier,
                         "verification_id": audit_key})
         changed += 1
+    if preserve_source_alternatives:
+        segments.sort(key=lambda segment: int(segment.get("evidence_order") or 0))
     return changed
 
 

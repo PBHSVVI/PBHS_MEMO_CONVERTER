@@ -17,6 +17,7 @@ from .http import SupabaseRest
 from .openai_credit import BUCKET, LEDGER, PBHS_URL, PILOT_JOB, storage_conflict
 
 AUTHORIZATION_ENV = "MEMO_LUNA_TRIAL_AUTHORIZATION"
+STAFF_TOKEN_ENV = "MEMO_LUNA_STAFF_WORKER_TOKEN"
 BINDING_PATH = LEDGER + "-authorizations/phase101a.json"
 
 
@@ -28,6 +29,13 @@ class LunaTrialFailure(RuntimeError):
         self.code = code
         self.public_message = message
         self.stage = stage
+
+
+@dataclass(frozen=True)
+class StaffLunaSource:
+    owner_id: str
+    source_name: str
+    source_sha256: str
 
 
 def _utc_time(value: str) -> datetime:
@@ -157,20 +165,43 @@ def strict_stage(callback: Callable, stage: str) -> Callable:
 def main() -> int:
     """Select the route before the Actions runner receives a Luna credential."""
     payload = os.environ.get(AUTHORIZATION_ENV, "")
+    staff_configured = (os.environ.get("MEMO_OPERATION", "process") == "process"
+                        and os.environ.get("MEMO_LUNA_STAFF_CONFIGURED") == "true")
+    db = None
     try:
         trial = False
-        if payload and os.environ.get("MEMO_OPERATION", "process") == "process":
+        staff = False
+        process = os.environ.get("MEMO_OPERATION", "process") == "process"
+        if staff_configured:
+            from .rolling_credit import StaffCreditRPC
+            db = SupabaseRest()
+            staff = StaffCreditRPC(
+                db, os.environ[STAFF_TOKEN_ENV], os.environ["MEMO_JOB_ID"],
+            ).scope()
+        if process and payload and not staff:
             db = SupabaseRest()
             if db.base != PBHS_URL:
                 raise LunaTrialFailure("LUNA_TRIAL_PROJECT_INVALID", "The worker project is outside the approved route.")
             trial = select_trial(db.get_job(os.environ["MEMO_JOB_ID"]), payload)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             output.write(f"luna_trial={str(trial).lower()}\n")
-        print("Supervised Luna route selected." if trial else "Existing job route selected.")
+            if os.environ.get("MEMO_LUNA_STAFF_CONFIGURED") == "true":
+                output.write(f"luna_staff={str(staff).lower()}\n")
+        print("Staff Luna route selected." if staff else "Supervised Luna route selected." if trial else "Existing job route selected.")
     except LunaTrialFailure as error:
         print(error.code)
         return 1
     except Exception:
+        if staff_configured and db is not None and db.base == PBHS_URL:
+            try:
+                db.patch_job(os.environ["MEMO_JOB_ID"], "dispatched", {
+                    "status": "failed_retryable", "stage": "luna_provider_failed",
+                    "error_code": "STAFF_LUNA_ROUTE_UNAVAILABLE",
+                    "error_message": "Staff conversion authorisation is temporarily unavailable.",
+                    "updated_at": datetime.now(UTC).isoformat(),
+                })
+            except Exception:
+                pass
         print("LUNA_TRIAL_ROUTE_UNAVAILABLE")
         return 1
     return 0

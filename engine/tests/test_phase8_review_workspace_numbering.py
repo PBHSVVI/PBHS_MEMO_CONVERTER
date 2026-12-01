@@ -185,13 +185,21 @@ def test_numbering_showback_and_edit_are_plain_teacher_language():
 
 def test_content_and_numbering_validation_remain_separate():
     page = PAGE.read_text(encoding="utf-8")
-    assert "if(!questionText&&!solutionLines.length&&!markingText)" in page
+    assert "if(!questionText&&!solutionLines.length&&!markingText&&!figureSelection)" in page
     assert "Enter the wording, working, or marking scheme you want to change." in page
     numbering = page.split("async function submitNumbering()", 1)[1].split(
         "function parseStructuredMarking", 1
     )[0]
     assert "question_text" not in numbering
     assert "solution_lines" not in numbering
+
+
+def test_edit_source_suggestion_resets_the_previous_manual_target():
+    page = PAGE.read_text(encoding="utf-8")
+    review = page.split("function renderTeacherDecision", 1)[1].split("if(options.length)prepareSourceFigurePicker", 1)[0]
+    edit = review.split("$('#editDecision').onclick=teacherAction", 1)[1]
+    assert "manualEditTarget='';manualEditQuestion=null" in edit
+    assert "$('#contentTarget').value=ex.affected_id;$('#contentTarget').readOnly=true" in edit
 
 
 def test_home_is_persistent_navigation_and_never_signs_out_or_mutates():

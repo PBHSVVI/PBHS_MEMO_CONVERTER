@@ -17,7 +17,7 @@ from .math_notation import (
 )
 from .mathematical_consistency import check_canonical_mathematics
 from .metadata import MetadataValidationError, extract_assessment_month, resolve_document_metadata
-from .structure import MAJOR_QUESTION_BOUNDARY_RE, find_question_ids, parse_mark_points
+from .structure import MAJOR_QUESTION_BOUNDARY_RE, find_question_ids, flatten_units, observed_document_total, parse_mark_points
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
@@ -57,7 +57,7 @@ DEFAULT_DESCRIPTOR = {
 }
 
 QUESTION_TOKEN_RE = re.compile(
-    r"(?m)(?:^|\n)[ \t]*(\d{1,2}(?:\.\d{1,2}){0,2})\.?(?=\s|$|\t)"
+    r"(?m)(?:^|\n)[ \t]*(\d{1,2}(?:\.\d{1,2}){0,3})\.?(?=\s|$|\t)"
 )
 OR_LINE_RE = re.compile(r"(?im)^\s*OR\s*$")
 TOTAL_RE = re.compile(r"(?i)\bTOTAL\s*[:=-]?\s*(\d{1,3})\b")
@@ -466,8 +466,8 @@ def _source_records(
     units = content.get("units")
     if units is None:
         records = []
-        for block_index, page in enumerate(content.get("pages", [])):
-            text = page.get("effective_text", "")
+        for block_index, block in enumerate(flatten_units(normalized)):
+            text = block["source"]
             if not text.strip():
                 continue
             records.append({
@@ -479,7 +479,7 @@ def _source_records(
                     "text": text,
                     "equations": [],
                     "content_role": "other",
-                    "source_ref": {"file_id": "source_1", "page": int(page.get("page") or 1)},
+                    "source_ref": {"file_id": "source_1", "page": int(block.get("page") or 1)},
                 }],
             })
         return records, max([p.get("page", 1) for p in content.get("pages", [])] or [1]), []
@@ -856,6 +856,9 @@ def _split_alternative_segments(segments: list[dict[str, Any]]) -> list[list[dic
         # confusing ordinary inline "or" answer notation with competing
         # solution paths.
         match = re.match(r"(?i)^\s*OR\b", raw_text)
+        if segment.get("source_alternative_start") and match is None:
+            branches.append([segment])
+            continue
         if collapsed.upper() == "OR" or match is not None:
             branches.append([])
             if match is not None and match.end() < len(raw_text):
@@ -877,6 +880,39 @@ def _split_alternative_segments(segments: list[dict[str, Any]]) -> list[list[dic
 def _source_ref(segment: dict[str, Any]) -> list[dict[str, Any]]:
     ref = segment.get("source_ref")
     return [ref] if isinstance(ref, dict) else []
+
+
+def _spatial_content(qdata: dict[str, Any]) -> list[dict[str, Any]]:
+    spatial_groups = [
+        group for group in qdata.get("spatial_visual_groups") or []
+        if isinstance(group, dict) and group.get("reliable")
+    ]
+    return [{
+        "text": "",
+        "content_role": "figure",
+        "source_ref": {"file_id": "source_1", "page": group.get("page")},
+        "evidence_order": int(group.get("evidence_order") or 0),
+        "interpretation_evidence_id": group.get("primary_step_id"),
+        "figure": {
+            "asset_id": group.get("asset_id"),
+            "semantic_role": "visual_answer",
+            "spatial_semantics_required": True,
+            "preservation_method": group.get("preservation_method"),
+            "spatial_visual_group_id": group.get("spatial_visual_group_id"),
+            "source_question_id": (
+                qdata.get("source_question_id") or group.get("source_question_id")
+            ),
+            "owner_question_id": qdata.get("question_id") or group.get("owner_question_id"),
+            "source_page": group.get("page"),
+            "crop_bounds": group.get("crop_bounds"),
+            "owned_bbox": group.get("owned_bbox"),
+            "page_bbox": group.get("page_bbox"),
+            "evidence_bbox_union": group.get("evidence_bbox_union"),
+            "visual_evidence_ids": group.get("visual_evidence_ids"),
+            "rendered_asset_ref": group.get("rendered_asset_ref"),
+            **({"teacher_confirmed_crop": True} if group.get("teacher_confirmed_crop") is True else {}),
+        },
+    } for group in spatial_groups]
 
 
 def _content_segments(
@@ -907,7 +943,7 @@ def _content_segments(
                     "teacher_correction_id": override.get("correction_id"),
                 }
                 for line in lines
-            ]
+            ] + _spatial_content(qdata)
 
     classified_source = [_classified_source_segment(segment) for segment in source_segments]
     native_figure_source = [
@@ -922,10 +958,6 @@ def _content_segments(
         ]
 
     visual_segments = qdata.get("visual_solution_segments")
-    spatial_groups = [
-        group for group in qdata.get("spatial_visual_groups") or []
-        if isinstance(group, dict) and group.get("reliable")
-    ]
     visual_content: list[dict[str, Any]] = []
     if isinstance(visual_segments, list):
         visual_content.extend([
@@ -939,36 +971,14 @@ def _content_segments(
                     "confidence": segment.get("confidence"),
                 },
                 "canonical_latex": segment.get("canonical_latex"),
+                **({"source_alternative_start": True} if segment.get("source_alternative_start") else {}),
                 "evidence_order": int(segment.get("evidence_order") or 0),
                 "interpretation_evidence_id": segment.get("interpretation_evidence_id"),
             }
             for segment in visual_segments
             if str(segment.get("text") or "").strip()
         ])
-    visual_content.extend({
-        "text": "",
-        "content_role": "figure",
-        "source_ref": {"file_id": "source_1", "page": group.get("page")},
-        "evidence_order": int(group.get("evidence_order") or 0),
-        "figure": {
-            "asset_id": group.get("asset_id"),
-            "semantic_role": "visual_answer",
-            "spatial_semantics_required": True,
-            "preservation_method": group.get("preservation_method"),
-            "spatial_visual_group_id": group.get("spatial_visual_group_id"),
-            "source_question_id": (
-                qdata.get("source_question_id") or group.get("source_question_id")
-            ),
-            "owner_question_id": qdata.get("question_id") or group.get("owner_question_id"),
-            "source_page": group.get("page"),
-            "crop_bounds": group.get("crop_bounds"),
-            "owned_bbox": group.get("owned_bbox"),
-            "page_bbox": group.get("page_bbox"),
-            "evidence_bbox_union": group.get("evidence_bbox_union"),
-            "visual_evidence_ids": group.get("visual_evidence_ids"),
-            "rendered_asset_ref": group.get("rendered_asset_ref"),
-        },
-    } for group in spatial_groups)
+    visual_content.extend(_spatial_content(qdata))
     if visual_content:
         for segment in visual_content:
             figure = segment.get("figure")
@@ -1121,8 +1131,11 @@ def _blocks_from_segments(
         if not text or re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,2}\.?", text):
             return
         teacher = bool(segment.get("teacher_correction_id"))
+        infix = re.match(r"^(?:[A-Za-z]|[+-]?\d+(?:[.,]\d+)?)\s*\\([A-Za-z]+)", text) if teacher else None
         typed_math = teacher and (
             TEACHER_INTERVAL.fullmatch(text) or re.fullmatch(r"\$[^$]+\$", text) or text.startswith("\\")
+            or (infix and infix[1] in SUPPORTED_LATEX_COMMANDS)
+            or re.match(r"^[+-]?(?:\d+(?:[.,]\d+)?|[A-Za-z])\s*[<>]\s*[+-]?(?:\d|[A-Za-z](?![A-Za-z]))", text)
         )
         if typed_math or _looks_math_like(text):
             try:
@@ -1405,7 +1418,7 @@ def _marking_points_for_alternatives(
     """
     source_branch_count = max(1, len(alternative_blocks))
 
-    interpreted=qdata.get("marking_interpretation")
+    interpreted = qdata.get("primary_source_proof") or qdata.get("marking_interpretation") or qdata.get("teacher_source_scheme")
     if interpreted and any(point.get("alternative",0) for point in qdata.get("mark_points") or []):
         raw_mark_branches=[""]*source_branch_count
         parsed_mark_branches=[[p for p in qdata["mark_points"] if p.get("alternative",0)==index] for index in range(source_branch_count)]
@@ -1666,6 +1679,8 @@ def _marking_points_for_alternatives(
                 if point.get("notation") == "constructed_verified":
                     mark["marking_provenance"] = {**provenance, "origin": "constructed_verified",
                                                   "verification_id": point.get("verification_id")}
+                    if point.get("primary_source_annotations"):
+                        mark["marking_provenance"]["source_annotations"] = point["primary_source_annotations"]
                 else:
                     mark["source_marking"] = {**provenance, "allocation_quote": point.get("source")}
                 mark["source_refs"]=point.get("source_refs") or mark["source_refs"]
@@ -1782,7 +1797,17 @@ def _build_item_tree(
                     }, *segments]
                 context_blocks = _blocks_from_segments(qid, "context", segments, issues)
             else:
-                source_branches = _split_alternative_segments(segments)
+                routes = qdata.get("primary_source_routes") if not qdata.get("content_override") else None
+                if routes:
+                    owned_steps = {segment.get("interpretation_evidence_id"): segment for segment in segments}
+                    if None in owned_steps or set(owned_steps) != {step for route in routes for step in route}:
+                        issues.append({"level": "red", "category": "primary_source_route_missing", "affected_id": qid,
+                                       "message": "Independently moderated source working is missing from its route."})
+                        source_branches = _split_alternative_segments(segments)
+                    else:
+                        source_branches = [[owned_steps[step] for step in route] for route in routes]
+                else:
+                    source_branches = _split_alternative_segments(segments)
                 alt_blocks = [
                     _blocks_from_segments(qid, "primary" if idx == 0 else f"or{idx}", branch, issues)
                     for idx, branch in enumerate(source_branches)
@@ -1843,6 +1868,8 @@ def _build_item_tree(
             item["marking_interpretation"]=qdata["marking_interpretation"]
             if qdata["marking_interpretation"].get("unconfirmed") or not computed or not evidence_summary or evidence_summary.get("status")!="present":
                 item["confidence"]={"score":0.5,"band":"amber","rationale":"Marking interpretation or source working requires teacher confirmation."}
+        if qdata is not None and qdata.get("primary_source_proof"):
+            item["primary_source_proof"] = qdata["primary_source_proof"]
         correction_origin = _correction_origin(qdata) if qdata else None
         if correction_origin is not None:
             item["correction_origin"] = correction_origin
@@ -2923,7 +2950,7 @@ def build_canonical_memo(
             subtotal_by_major.setdefault(int(resolved_major), int(subtotal["value"]))
             continue
         explicit_owner = str(subtotal.get("after_question") or "").strip()
-        if re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,2}", explicit_owner):
+        if re.fullmatch(r"\d{1,2}(?:\.\d{1,2}){0,3}", explicit_owner):
             subtotal_by_major.setdefault(
                 int(explicit_owner.split(".")[0]), int(subtotal["value"])
             )
@@ -3044,19 +3071,24 @@ def build_canonical_memo(
         int(value) for value in TOTAL_RE.findall(all_text)
         if 1 <= int(value) <= 999
     ]
-    observed_final = totals_found[-1] if totals_found else None
+    document_map = normalized["content"].get("document_map")
+    observed_final = (
+        observed_document_total(normalized) if document_map else totals_found[-1] if totals_found else None
+    )
     computed_final = sum(int(q["subtotal"]["computed"] or 0) for q in questions)
     expected_final = observed_final
 
     source = ingestion.get("source", {})
     document_id = "memo_" + str(source.get("sha256", normalized.get("job_id", "unknown")))[:24]
 
+    metadata_text = (document_map or {}).get("header_text") or all_text
     try:
         metadata = resolve_document_metadata(
-            all_text,
+            metadata_text,
             job.get("teacher_metadata"),
             teacher_metadata_revision=int(job.get("teacher_metadata_revision") or 0),
             require_missing_review="teacher_metadata" in job,
+            filing_metadata=job.get("filing_metadata") if document_map else None,
         )
     except MetadataValidationError as exc:
         raise CanonicalizationError(
@@ -3084,8 +3116,16 @@ def build_canonical_memo(
             "message": "The source contains contradictory document metadata.",
             "suggestions": [{"conflicting_fields": sorted(metadata["source_conflicts"])}],
         })
+    if metadata["filing_conflicts"]:
+        new_issues.append({
+            "level": "amber",
+            "category": "document_metadata_source_conflict",
+            "affected_id": None,
+            "message": "The assessment cover and the saved filing details disagree.",
+            "suggestions": [{"conflicting_fields": metadata["filing_conflicts"]}],
+        })
 
-    assessment_month = extract_assessment_month(all_text, metadata["effective"]["year"])
+    assessment_month = extract_assessment_month(metadata_text, metadata["effective"]["year"])
     memo: dict[str, Any] = {
         "schema_version": "1.0",
         "document_id": document_id,

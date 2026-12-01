@@ -20,6 +20,8 @@ from engine.src.memo_engine.semantic import build_semantic_plan
     (r"P(MS\cap GT\cap BBT')=\frac{10}{250}=\frac{1}{25}=0.04",
      r"P(MS\cap GT\cap BBT')=\frac{10}{250}=\frac{1}{25}=0.04"),
     (r"\\frac{6!\\times 2}{2!2!}=360", r"\frac{6!\times 2}{2!2!}=360"),
+    (r"T=\text{R}12\,345{,}67", r"T=\text{R}12\,345{,}67"),
+    (r"2<-y\leq5", r"2<-y\leq5"),
 ])
 def test_confirmed_teacher_math_retains_source_and_single_latex_commands(source, canonical):
     refs = {"page": 2, "file_id": "source_1"}
@@ -38,6 +40,11 @@ def test_unknown_teacher_math_commands_fail_closed_and_probability_arithmetic_is
     issues = []
     assert not _blocks_from_segments("9.2", "primary", [
         {"text": r"\\unknown{10}=1", "teacher_correction_id": "id"},
+    ], issues)
+    assert [issue["category"] for issue in issues] == ["math_plain_text_ambiguous"]
+    issues.clear()
+    assert not _blocks_from_segments("9.2", "primary", [
+        {"text": r"x=12\#345", "teacher_correction_id": "saved"},
     ], issues)
     assert [issue["category"] for issue in issues] == ["math_plain_text_ambiguous"]
     assert check_expression(r"P(MS\cap GT\cap BBT')=\frac{10}{250}=\frac{1}{25}=0.04")[0]["status"] == CHECKED_PASS

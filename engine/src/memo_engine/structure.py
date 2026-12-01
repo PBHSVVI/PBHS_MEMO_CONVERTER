@@ -20,7 +20,7 @@ MAJOR_QUESTION_BOUNDARY_RE = re.compile(
 )
 PAGE_LABEL_RE = re.compile(r"(?im)\bPage[ \t]+(\d{1,3})[ \t]+of[ \t]+\d{1,3}\b")
 SUBTOTAL_RE = re.compile(r"\[(\d{1,3})\]")
-DOCUMENT_TOTAL_RE = re.compile(r"(?i)\bTOTAL\s*[:=-]?\s*(\d{1,3})\b")
+DOCUMENT_TOTAL_RE = re.compile(r"(?i)\bTOTAL\s*[:=-]?\s*\[?\s*(\d{1,3})\b")
 PAREN_NUMBER_RE = re.compile(r"\((\d{1,2})\)")
 MARK_TOKEN_RE = re.compile(r"(?i)^\s*(\d+)\s*(.*)$")
 CODE_RE = re.compile(r"(?i)^(S\s*[/\-]?\s*R|CA|SF|AO|M|A|F|S|R)\b")
@@ -86,7 +86,7 @@ def _question_occurrences(text: str) -> list[tuple[int, str]]:
 
         # Statistics/data rows such as ``68 ; 29 ; 31 ; ...`` must never create
         # a major question merely because a number begins the line.
-        if not tail or re.match(r"^[;,|]", tail):
+        if not tail or re.match(r"^[;,|=<>≤≥×÷+*/]", tail):
             continue
         if re.match(r"^[\d.,;|+\-\s]+$", tail):
             continue
@@ -178,6 +178,18 @@ def derive_source_locator(
     if not 0 <= block_index < len(blocks):
         return None
     block = blocks[block_index]
+    if block.get("layout"):
+        layout = block["layout"]
+        if layout.get("question_id") != question_id or layout.get("role") == "continuation":
+            return None
+        return source_locator_for_question({
+            "question_id": question_id,
+            "source_page": block["page"],
+            "source_heading_major": layout.get("parent_heading"),
+            "source_line": block["source"],
+            "source_character_offset": 0,
+            "source_block_index": block_index,
+        })
     source = str(block.get("source") or "")
     occurrences = [item for item in _question_occurrences(source) if item[1] == question_id]
     if len(occurrences) != 1:
@@ -462,6 +474,16 @@ def _partition_mark_points(
 
 def flatten_units(normalized: dict[str, Any]) -> list[dict[str, Any]]:
     content = normalized["content"]
+    if document_map := content.get("document_map"):
+        return [{
+            "kind": "page",
+            "source": block["text"],
+            "marking": "",
+            "allocation": (block.get("allocation") or {}).get("text", ""),
+            "cells": [block["text"]],
+            "page": block["page"],
+            "layout": block,
+        } for block in document_map["blocks"]]
     units = content.get("units")
     if units is None:
         result = []
@@ -588,12 +610,17 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
     for idx, block in enumerate(blocks):
         source = block["source"]
         occurrences: list[dict[str, Any]] = []
-        for offset, qid in _question_occurrences(source):
-            source_page = _source_page_at(source, offset, block.get("page"))
+        layout = block.get("layout")
+        if layout:
+            planned = [(0, layout["question_id"])] if layout.get("question_id") else []
+        else:
+            planned = _question_occurrences(source)
+        for offset, qid in planned:
+            source_page = block["page"] if layout else _source_page_at(source, offset, block.get("page"))
             signature = _occurrence_signature(source, offset)
             extraction_key = (qid, source_page, signature)
             prior_block = seen_extracted_occurrences.get(extraction_key)
-            if prior_block is not None and prior_block != idx:
+            if not layout and prior_block is not None and prior_block != idx:
                 continue
             seen_extracted_occurrences.setdefault(extraction_key, idx)
             occurrences.append({
@@ -616,10 +643,15 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
         marking = block["marking"]
         allocation_text = block["allocation"]
         combined = "\n".join(block["cells"])
+        layout = block.get("layout")
 
         qids = block_qids[idx]
         allocs = printed_allocations(allocation_text)
-        subtotal_matches = list(SUBTOTAL_RE.finditer(combined))
+        subtotal_matches = [
+            match for match in SUBTOTAL_RE.finditer(combined)
+            if (layout is None or layout["role"] == "subtotal")
+            and not DOCUMENT_TOTAL_RE.search(_source_line_at(combined, match.start()))
+        ]
         all_points = parse_mark_points(marking)
 
         effective_occurrences = block_occurrences[idx]
@@ -629,7 +661,7 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
             if item["is_heading"]
         ]
         for match in subtotal_matches:
-            source_page = _source_page_at(combined, match.start(), block.get("page"))
+            source_page = block["page"] if layout else _source_page_at(combined, match.start(), block.get("page"))
             context = _source_line_at(combined, match.start()).lower()
             extraction_key = (int(match.group(1)), source_page, context)
             prior_block = seen_extracted_subtotals.get(extraction_key)
@@ -666,6 +698,7 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
                         str(resolved_major) if resolved_major is not None else None
                     ),
                     "page": source_page,
+                    **({"bbox": layout["bbox"], "logical_page": layout["logical_page"]} if layout else {}),
                     "source_block_index": idx,
                     "character_offset": match.start(),
                 },
@@ -759,7 +792,9 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
         for qid in qids:
             qt = qtuple(qid)
             major = qt[0]
-            is_context = qid in context_qids
+            if layout and layout["role"] == "continuation":
+                continue
+            is_context = layout["context_only"] if layout else qid in context_qids
             occurrence = occurrence_by_qid[qid]
             preceding_heading = next(
                 (
@@ -868,6 +903,20 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
                     str(preceding_heading)
                     if preceding_heading is not None else None
                 ),
+                **({
+                    "source_question_id": qid,
+                    "source_parent_question_id": ".".join(qid.split(".")[:-1]) or None,
+                    "source_logical_page": layout["logical_page"],
+                    "source_region": layout["region"],
+                    "source_region_asset": layout["asset_path"],
+                    "source_label_bbox": layout["bbox"],
+                } if layout else {}),
+                **({"printed_marks_source": {
+                    "file_id": "source_1", "page": occurrence["source_page"],
+                    "logical_page": layout["logical_page"], "quote": layout["allocation"]["text"],
+                    "bbox": layout["allocation"]["bbox"], "source_block_index": idx,
+                    "source_character_offset": occurrence["offset"],
+                }} if layout and layout["allocation"] else {}),
             })
 
             if not is_context:
@@ -877,7 +926,10 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
             current_heading_major = heading_positions[-1][1]
 
     occurrences_by_qid: dict[str, list[dict[str, Any]]] = {}
-    for occurrences in block_occurrences.values():
+    for idx, occurrences in block_occurrences.items():
+        layout = blocks[idx].get("layout") or {}
+        if layout.get("role") == "continuation":
+            continue
         for occurrence in occurrences:
             occurrences_by_qid.setdefault(occurrence["question_id"], []).append(
                 occurrence
@@ -898,6 +950,9 @@ def extract_structure(normalized: dict[str, Any]) -> dict[str, Any]:
                         "source_block_index": item["source_block_index"],
                         "character_offset": item["offset"],
                         "source_line": item["source_line"],
+                        **({"source_region": blocks[item["source_block_index"]]["layout"]["region"],
+                            "source_region_asset": blocks[item["source_block_index"]]["layout"]["asset_path"]}
+                           if blocks[item["source_block_index"]].get("layout") else {}),
                     }
                     for item in occurrences
                 ]

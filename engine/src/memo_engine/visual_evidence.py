@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import datetime as dt
 import hashlib
 import io
@@ -14,7 +15,7 @@ from PIL import Image, ImageStat
 
 from .ai_router import ProviderError, _post_json, configured_provider
 from .math_notation import normalize_visual_math
-from .visual_coordinates import OPENAI_COORDINATE_CONTRACT, openai_crop_pixels
+from .visual_coordinates import OPENAI_COORDINATE_CONTRACT, json_digest, openai_crop_pixels
 from .provider_fabric import (
     PRIVACY_SCHOOL_PRIVATE,
     TASK_VISUAL_INTERPRETATION,
@@ -57,8 +58,8 @@ VISUAL_CONTENT_FAILURE_CODES = {
     "AI_PROVIDER_REQUEST_REJECTED",
     "AI_PROVIDER_HTTP_ERROR",
 }
-QUESTION_REF_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2}){0,2}$")
-QUESTION_TOKEN_RE = re.compile(r"(?<!\d)(\d{1,2}(?:\.\d{1,2}){1,2})\.?(?!\d)")
+QUESTION_REF_RE = re.compile(r"^\d{1,2}(?:\.\d{1,2}){0,3}$")
+QUESTION_TOKEN_RE = re.compile(r"(?<!\d)(\d{1,2}(?:\.\d{1,2}){1,3})\.?(?!\d)")
 WRITE_ON_RE = re.compile(r"\bWRITE[ -]?ON\s+(?:TEST|ASSESSMENT|PAPER)\b", re.I)
 
 
@@ -290,6 +291,18 @@ def _question_regions(page: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _layout_regions(normalized: dict, page: int, *, items_only: bool = True) -> list[dict]:
+    blocks = normalized["content"]["document_map"]["blocks"]
+    return [{
+        "question_refs": [item["question_id"]],
+        "bbox": item["region"],
+        "owned_bbox": item["region"],
+        "asset_path": item["asset_path"],
+        "printed_text": item["text"],
+    } for item in blocks if item["page"] == page and item.get("region")
+        and (not items_only or item["role"] == "item")]
+
+
 def _render_regions(source_bytes: bytes, normalized: dict[str, Any]) -> list[dict[str, Any]]:
     kind = normalized.get("content", {}).get("kind")
     flagged = [
@@ -328,23 +341,36 @@ def _render_regions(source_bytes: bytes, normalized: dict[str, Any]) -> list[dic
 
     regions: list[dict[str, Any]] = []
     max_regions = max(1, min(40, int(os.environ.get("MEMO_VISION_MAX_REGIONS", "24"))))
+    layout = normalized["content"].get("document_map")
+    page_roles = {item["page"]: item["classification"] for item in (layout or {}).get("pages", [])}
+    if layout:
+        flagged = [page for page in flagged if page_roles.get(page["page"]) == "question"]
     try:
+        planned_pages = []
         for page_meta in flagged:
+            page = document.load_page(int(page_meta["page"]) - 1)
+            plan = _layout_regions(normalized, page_meta["page"]) if layout else _question_regions(page)
+            planned_pages.append(plan)
+        extra_regions = max(0, max_regions - len(flagged))
+        for page_meta, page_regions in zip(flagged, planned_pages, strict=True):
             page_number = int(page_meta["page"])
             page = document.load_page(page_number - 1)
             page_bounds = [float(value) for value in page.rect]
-            page_regions = _question_regions(page)
+            extras = max(0, len(page_regions) - 1)
+            page_fallback = extras > extra_regions
+            if page_fallback:
+                page_regions = []
+            else:
+                extra_regions -= extras
             if not page_regions:
                 page_regions = [{"question_refs": [], "bbox": None}]
             for region_index, region in enumerate(page_regions, start=1):
-                if len(regions) >= max_regions:
-                    break
                 clip = fitz.Rect(region["bbox"]) if region["bbox"] else None
                 pixmap = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), clip=clip, alpha=False)
                 image_bytes = pixmap.tobytes("png")
                 if region["question_refs"]:
                     suffix = "-".join(region["question_refs"]).replace(".", "_")
-                    asset_path = f"internal/visual/regions/page-{page_number:04d}-q{suffix}.png"
+                    asset_path = region.get("asset_path") or f"internal/visual/regions/page-{page_number:04d}-q{suffix}.png"
                 else:
                     asset_path = f"internal/visual/pages/page-{page_number:04d}.png"
                 regions.append({
@@ -359,14 +385,13 @@ def _render_regions(source_bytes: bytes, normalized: dict[str, Any]) -> list[dic
                     "asset_path": asset_path,
                     "image_bytes": image_bytes,
                     "mime_type": "image/png",
-                    "printed_text": page_meta.get("digital_text", ""),
+                    "printed_text": region.get("printed_text", page_meta.get("digital_text", "")),
+                    "page_fallback_for_region_budget": page_fallback,
                     "region_index": region_index,
                     "page_bbox": page_bounds,
                     "pixel_width": int(pixmap.width),
                     "pixel_height": int(pixmap.height),
                 })
-            if len(regions) >= max_regions:
-                break
     finally:
         document.close()
     return regions
@@ -1156,12 +1181,13 @@ def extract_visual_evidence(
 
     artifacts: list[dict[str, Any]] = []
     unique_regions: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     for region in regions:
         digest = hashlib.sha256(region["image_bytes"]).hexdigest()
-        if digest in seen:
+        identity = region["asset_path"], digest
+        if identity in seen:
             continue
-        seen.add(digest)
+        seen.add(identity)
         artifact = {
             "path": region["asset_path"],
             "data": region["image_bytes"],
@@ -1188,6 +1214,9 @@ def extract_visual_evidence(
         record["summary"]["image_count"] += 1
 
     total_regions = len(unique_regions)
+    record["summary"]["page_budget_fallback_count"] = sum(
+        bool(region.get("page_fallback_for_region_budget")) for region, _ in unique_regions
+    )
     composite_by_crop = {
         str(item.get("crop_digest")): item
         for item in record.get("composite_checkpoints") or []
@@ -1644,6 +1673,126 @@ def _positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
+def bind_scanned_pdf_evidence(
+    source_bytes: bytes, normalized: dict, visual: dict,
+) -> tuple[dict, list[dict]]:
+    """Project saved full-page observations onto exact question occurrences.
+
+    Coordinates and original responses keep their recognition raster identity.
+    Focused crops are derived locally from the same source, with no provider use.
+    """
+    layout = normalized["content"].get("document_map")
+    if not layout:
+        return visual, []
+
+    import fitz
+
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    if source_digest != visual.get("source_sha256") or source_digest != normalized["source"]["sha256"]:
+        raise VisualEvidenceError("VISUAL_SOURCE_MISMATCH", "Visual evidence does not match the source document.")
+    record = copy.deepcopy(visual)
+    assets = {asset["path"]: asset for asset in record.get("assets", [])}
+    responses = {item["region_id"]: item for item in record.get("coordinate_responses", [])}
+    runs = {run["rendered_asset_ref"]: run for run in record.get("runs", [])
+            if run.get("success") is True and run.get("source_digest") == source_digest}
+    artifacts = []
+    request_roots = {}
+    with fitz.open(stream=source_bytes, filetype="pdf") as document:
+        for page in layout["pages"]:
+            physical = page["page"]
+            if page["classification"] != "question":
+                continue
+            source_page = document.load_page(physical - 1)
+            page_bbox = list(source_page.rect)
+            for region in _layout_regions(normalized, physical, items_only=False):
+                ref = region["asset_path"]
+                if ref in assets:
+                    continue
+                box = region["bbox"]
+                pix = source_page.get_pixmap(matrix=fitz.Matrix(2, 2), clip=fitz.Rect(box), alpha=False)
+                data = pix.tobytes("png")
+                digest = hashlib.sha256(data).hexdigest()
+                assets[ref] = {
+                    "path": ref, "sha256": digest, "size_bytes": len(data), "mime_type": "image/png",
+                    "pixel_width": pix.width, "pixel_height": pix.height, "page": physical,
+                    "question_refs": region["question_refs"], "page_bbox": page_bbox,
+                    "render_bbox": box, "owned_bbox": box, "preservation_method": "source_crop",
+                }
+                artifacts.append({"path": ref, "data": data, "sha256": digest, "content_type": "image/png"})
+
+            ref = f"internal/visual/pages/page-{physical:04d}.png"
+            run, response, asset = runs.get(ref), responses.get(ref), assets.get(ref)
+            if not (run and response and asset and asset.get("render_bbox") == page_bbox
+                    and asset.get("page_bbox") == page_bbox):
+                continue
+            provenance = response.get("provenance") or {}
+            original = provenance.get("provider_response")
+            if not isinstance(original, dict) or original.get("page") != physical:
+                continue
+            pix = source_page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            digest = hashlib.sha256(pix.tobytes("png")).hexdigest()
+            if digest != asset["sha256"] or digest != run.get("crop_digest") or digest != response.get("crop_digest"):
+                continue
+            try:
+                replay = openai_crop_pixels(original, pix.width, pix.height)
+                if replay["coordinate_provenance"] != provenance:
+                    continue
+                validated = validate_visual_response({**replay, "provider": "openai"}, {
+                    "page": physical, "pixel_width": pix.width, "pixel_height": pix.height,
+                    "render_bbox": page_bbox, "page_bbox": page_bbox, "asset_path": ref,
+                })
+            except (ValueError, KeyError, TypeError, VisualEvidenceError):
+                continue
+            request_roots[ref] = (asset, original, validated)
+
+    region_owners: dict[int, list[dict]] = {}
+    for page in layout["pages"]:
+        region_owners[page["page"]] = _layout_regions(normalized, page["page"])
+    bound_count = 0
+    for field in ("evidence", "mark_changes"):
+        for item in record.get(field, []):
+            ref = item.get("recognition_asset_ref") or item.get("rendered_asset_ref")
+            if ref not in request_roots or item.get("recognition_asset_ref"):
+                continue
+            asset, original, replay = request_roots[ref]
+            if item.get("provider_response_digest") != json_digest(original):
+                continue
+            box = _finite_bbox(item.get("source_page_bbox"))
+            if box is None or not _bbox_inside(box, asset["page_bbox"]):
+                continue
+            if not any(
+                all(candidate.get(key) == item.get(key) for key in
+                    ("question_ref", "kind", "transcription", "printed_value", "visual_value",
+                     "provider_bbox", "source_page_bbox"))
+                for candidate in replay[field]
+            ):
+                continue
+            matches = [region for region in region_owners.get(asset["page"], [])
+                       if _bbox_inside(box, region["owned_bbox"])]
+            if len(matches) != 1:
+                continue
+            region = matches[0]
+            qid = region["question_refs"][0]
+            if item.get("question_ref") not in (None, qid):
+                continue
+            item.update({
+                "recognition_asset_ref": ref,
+                "rendered_asset_ref": region["asset_path"],
+                "owned_question_ref": qid,
+                "owned_bbox": region["owned_bbox"],
+                "association_status": "owned",
+            })
+            bound_count += 1
+    for item in record.get("evidence", []):
+        if item.get("effective", True) and item.get("association_status") == "unanchored":
+            item["effective"] = False
+            item["evidence_status"] = "scan_owner_unverified"
+    record["assets"] = list(assets.values())
+    record["document_map_replay"] = {"full_page_responses_verified": len(request_roots),
+                                     "newly_bound_observations": bound_count}
+    return record, artifacts
+
+
 def spatial_visual_groups(
     evidence_items: list[dict[str, Any]],
     assets: list[dict[str, Any]],
@@ -1661,7 +1810,7 @@ def spatial_visual_groups(
     for order, item in enumerate(evidence_items):
         if not item.get("effective", True) or item.get("kind") != "diagram_entry":
             continue
-        qid = str(item.get("question_ref") or "")
+        qid = str(item.get("owned_question_ref") or item.get("question_ref") or "")
         asset_ref = str(item.get("rendered_asset_ref") or "")
         try:
             page = int(item.get("page"))
@@ -1803,9 +1952,12 @@ def _context_annotation_needs_no_separate_review(
 
 def fuse_visual_evidence(structure: dict[str, Any], visual: dict[str, Any]) -> dict[str, Any]:
     questions = {str(item.get("question_id")): item for item in structure.get("questions", [])}
-    def target_for(qid: Any, page: Any) -> dict[str, Any] | None:
+    def target_for(qid: Any, page: Any, source_asset: Any = None) -> dict[str, Any] | None:
         matches=[q for q in structure.get("questions",[]) if str(q.get("question_id"))==str(qid)]
         exact=[q for q in matches if q.get("source_page")==page]
+        anchored = [q for q in exact if source_asset and q.get("source_region_asset") == source_asset]
+        if len(anchored) == 1:
+            return anchored[0]
         if len(exact)==1:return exact[0]
         if len(matches)==1 and matches[0].get("source_page") is None:return matches[0]
         return None
@@ -1814,7 +1966,12 @@ def fuse_visual_evidence(structure: dict[str, Any], visual: dict[str, Any]) -> d
     _deduplicate_visual_items(evidence_items)
     mark_changes = visual.get("mark_changes", [])
     _deduplicate_visual_items(mark_changes)
-    spatial_groups = spatial_visual_groups(evidence_items, visual.get("assets") or [])
+    unresolved_figures = [
+        {**item, "effective": True}
+        for item in evidence_items
+        if item.get("kind") == "diagram_entry" and item.get("evidence_status") == "scan_owner_unverified"
+    ]
+    spatial_groups = spatial_visual_groups([*evidence_items, *unresolved_figures], visual.get("assets") or [])
     spatial_evidence_ids = {
         evidence_id
         for group in spatial_groups
@@ -1827,7 +1984,8 @@ def fuse_visual_evidence(structure: dict[str, Any], visual: dict[str, Any]) -> d
     association_items.extend({**item, "association_status": "unresolved_question"}
         for item in evidence_items
         if item.get("effective", True)
-        and target_for(item.get("owned_question_ref") or item.get("question_ref"),item.get("page")) is None
+        and target_for(item.get("owned_question_ref") or item.get("question_ref"),
+                       item.get("page"), item.get("rendered_asset_ref")) is None
     )
     association_by_id = {
         (visual_association_unit_key(item), item["evidence_id"]): item for item in association_items
@@ -1854,7 +2012,7 @@ def fuse_visual_evidence(structure: dict[str, Any], visual: dict[str, Any]) -> d
             "suggestions": [unit],
         })
     for group in spatial_groups:
-        target = target_for(group.get("owner_question_id"),group.get("page"))
+        target = target_for(group.get("owner_question_id"), group.get("page"), group.get("rendered_asset_ref"))
         if target is not None:
             target.setdefault("essential_visual_evidence", []).append(group)
         if target is not None and group.get("reliable"):
@@ -1881,7 +2039,7 @@ def fuse_visual_evidence(structure: dict[str, Any], visual: dict[str, Any]) -> d
         })
     for evidence_order, item in enumerate(evidence_items):
         question_ref = item.get("question_ref") or item.get("owned_question_ref")
-        target = target_for(question_ref,item.get("page")) if question_ref is not None else None
+        target = target_for(question_ref, item.get("page"), item.get("rendered_asset_ref")) if question_ref is not None else None
         confidence = float(item.get("confidence") or 0)
         if not item.get("effective", True):
             continue
@@ -1938,7 +2096,7 @@ def fuse_visual_evidence(structure: dict[str, Any], visual: dict[str, Any]) -> d
             continue
         structure.setdefault("exceptions", []).append({
             "level": "amber", "category": "visual_mark_change_review",
-            "affected_id": change.get("question_ref"),
+            "affected_id": change.get("owned_question_ref") or change.get("question_ref"),
             "message": "A handwritten mark allocation differs from the printed value and requires confirmation.",
             "suggestions": [{
                 "printed_value": change.get("printed_value"),

@@ -9,6 +9,7 @@ import { HISTORY_CATEGORY, HISTORY_OPERATION, buildHistoryResolution } from "../
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const KINDS = new Set(["suggestion", "typed", "photo", "upload"]);
 const QUESTION_ID_RE = /^\d{1,2}(?:\.\d{1,2}){0,2}$/;
+const PARSED_CONTENT_QUESTION_ID_RE = /^\d{1,2}(?:\.\d{1,2}){0,3}$/;
 const MARK_CODES = new Set(["M", "A", "CA", "F", "S", "R", "S/R", "SF", "AO"]);
 const SEMANTIC_RESOLUTION_CODES = new Set(["M", "A", "CA", "F", "S", "R", "S/R", "SF", "AO"]);
 const GENERAL_SEMANTIC_TO_CODE: Record<string, string> = {
@@ -1058,7 +1059,10 @@ export default {
         const question = selected.length === 1 ? selected[0] : undefined;
         const selectedSourceIndex = question?.source_block_index == null ? null : Number(question.source_block_index);
         const replacementConflict = replacementId !== targetId && questions.some((entry) => entry && typeof entry === "object" && entry !== question && String((entry as Record<string, unknown>).question_id ?? "") === replacementId);
-        if (!QUESTION_ID_RE.test(targetId) || !QUESTION_ID_RE.test(replacementId) || !withinScope(targetId) || !withinScope(replacementId) || (!teacherInitiated && directItemReview && targetId !== affectedId) || !question || replacementConflict || (suppliedSourceIndex !== null && (!Number.isInteger(suppliedSourceIndex) || suppliedSourceIndex < 0))) {
+        const existingParsedItem = teacherInitiated && targetId === replacementId &&
+          value.restore_source_state !== true && suppliedSourceIndex !== null &&
+          PARSED_CONTENT_QUESTION_ID_RE.test(targetId);
+        if ((!existingParsedItem && (!QUESTION_ID_RE.test(targetId) || !QUESTION_ID_RE.test(replacementId))) || !withinScope(targetId) || !withinScope(replacementId) || (!teacherInitiated && directItemReview && targetId !== affectedId) || !question || replacementConflict || (suppliedSourceIndex !== null && (!Number.isInteger(suppliedSourceIndex) || suppliedSourceIndex < 0))) {
           return Response.json({ error: "invalid_child_repair_target" }, { status: 400 });
         }
         let priorPatch: Record<string, unknown> | null = null;
@@ -1251,6 +1255,28 @@ export default {
               hint.source_block_index === entry.source_block_index && hint.source_page === entry.source_page))));
         const question = applicable.length === 1 ? applicable[0] as Record<string, unknown> : undefined;
         const profile = ordinaryMathSemanticProfile(question, {});
+        const sourceReview = ["source_marking_clarification", "source_guideline_unverified"].includes(exception.category) &&
+          !teacherInitiated && (exception.suggestions ?? []).some((hint: any) => hint.clarification &&
+            hint.source_block_index === question?.source_block_index && hint.source_page === question?.source_page);
+        const figureAssets = sourceReview && Array.isArray(question?.source_review_assets) ? question.source_review_assets : [];
+        let figureSelection: { path: string; bounds: number[] } | null = null;
+        if (value.figure_selection !== undefined || figureAssets.length) {
+          const selection = value.figure_selection as Record<string, unknown> | undefined;
+          const path = typeof selection?.path === "string" ? selection.path : "";
+          const bounds = selection?.bounds;
+          const selected = figureAssets.filter((asset: any) => asset.path === path && asset.page === question?.source_page);
+          if (selected.length !== 1 || !Array.isArray(bounds) || bounds.length !== 4 ||
+              bounds.some((n) => !Number.isInteger(n) || n < 0 || n > 1000) || bounds[2] <= bounds[0] || bounds[3] <= bounds[1]) {
+            return Response.json({error: "invalid_source_figure_selection"}, {status: 400});
+          }
+          const [x0,y0,x1,y1] = selected[0].render_bbox;
+          const [left,top,right,bottom] = selected[0].owned_bbox;
+          if (x0+(x1-x0)*bounds[0]/1000 < left || y0+(y1-y0)*bounds[1]/1000 < top ||
+              x0+(x1-x0)*bounds[2]/1000 > right || y0+(y1-y0)*bounds[3]/1000 > bottom) {
+            return Response.json({error: "invalid_source_figure_selection"}, {status: 400});
+          }
+          figureSelection = {path, bounds};
+        }
         const markPoints = rawPoints.map((point) => {
           const item = point && typeof point === "object" ? point as Record<string, unknown> : {};
           const code = typeof item.code === "string" ? item.code.toUpperCase() : "";
@@ -1262,15 +1288,17 @@ export default {
             semantic: markSemantic(code, descriptor, profile),
             source: typeof item.source === "string" ? item.source.trim() : "",
             notation: "teacher_confirmed",
+            ...(sourceReview ? { alternative: Number(item.alternative ?? 0) } : {}),
           };
         });
-        const invalidTarget = !QUESTION_ID_RE.test(targetId) || !question || (
+        const invalidTarget = !PARSED_CONTENT_QUESTION_ID_RE.test(targetId) || !question ||
+          (!QUESTION_ID_RE.test(targetId) && value.source_block_index !== question.source_block_index) || (
           !teacherInitiated && typeof exception.affected_id === "string" &&
-          QUESTION_ID_RE.test(exception.affected_id) && targetId !== exception.affected_id
+          PARSED_CONTENT_QUESTION_ID_RE.test(exception.affected_id) && targetId !== exception.affected_id
         );
         const sourceCorrectionRequired = exception.category === "mathematical_consistency_conflict" ||
           (Array.isArray(exception.suggestions) && exception.suggestions.some((item: any) => item?.guideline_provider_decision === "source_issue"));
-        const invalidContent = (!questionText && !solutionLines.length && (!markPoints.length || sourceCorrectionRequired)) || questionText.length > 2000 ||
+        const invalidContent = (!questionText && !solutionLines.length && !figureSelection && (!markPoints.length || sourceCorrectionRequired)) || questionText.length > 2000 ||
           solutionLines.length > 80 || solutionLines.some((line) => line.length > 1000);
         const invalidMarks = markPoints.some((point) =>
           !Number.isInteger(point.count) || point.count < 1 || point.count > 10 ||
@@ -1279,13 +1307,21 @@ export default {
         if (invalidTarget || invalidContent || invalidMarks) {
           return Response.json({ error: "invalid_content_correction" }, { status: 400 });
         }
-        const conditionalAccuracy = markPoints.length >= 2 && markPoints.every((point) =>
+        const conditionalAccuracy = !sourceReview && markPoints.length >= 2 && markPoints.every((point) =>
           ["A", "CA"].includes(point.code) && /\bcorrect\b/i.test(point.descriptor)
         );
+        const branchCount = 1 + solutionLines.filter((line) => /^OR$/i.test(line)).length;
+        const branchTotals = Array.from({length: branchCount}, (_, index) =>
+          markPoints.filter((point) => point.alternative === index).reduce((total, point) => total + point.count, 0));
+        if (sourceReview && Number.isInteger(question?.printed_marks) && (
+            markPoints.some((point) => !Number.isInteger(point.alternative) || point.alternative! < 0 || point.alternative! >= branchCount) ||
+            branchTotals.some((total) => total !== question?.printed_marks))) {
+          return Response.json({ error: "invalid_content_marking_total" }, { status: 400 });
+        }
         const expectedTotal = conditionalAccuracy
           ? Math.max(...markPoints.map((point) => point.count))
-          : markPoints.reduce((total, point) => total + point.count, 0);
-        if (!questionText && !solutionLines.length &&
+          : sourceReview ? Math.max(...branchTotals) : markPoints.reduce((total, point) => total + point.count, 0);
+        if (!figureSelection && !questionText && !solutionLines.length &&
             (!Number.isInteger(question?.printed_marks) || expectedTotal !== question?.printed_marks)) {
           return Response.json({ error: "invalid_content_marking_total" }, { status: 400 });
         }
@@ -1299,16 +1335,17 @@ export default {
           source_block_index: Number(question?.source_block_index),
           question_text: questionText || null,
           solution_lines: solutionLines,
+          ...(figureSelection ? {figure_selection: figureSelection} : {}),
           ...(markPoints.length ? {
             printed_marks: expectedTotal,
             mark_points: markPoints,
             expected_total: expectedTotal,
-            mark_calculation_mode: conditionalAccuracy ? "conditional_accuracy" : "additive",
+            mark_calculation_mode: sourceReview && branchCount > 1 ? "alternative_max" : conditionalAccuracy ? "conditional_accuracy" : "additive",
           } : {}),
           correction_scope: teacherInitiated ? "teacher_initiated_item" : "content",
           reinterpretation_method: "structured_content_editor",
         };
-        displayText = `Replace the question or memo content for Question ${targetId}${markPoints.length ? " and use the supplied marking scheme" : ""}.`;
+        displayText = `Update Question ${targetId}${markPoints.length ? " with the supplied marking scheme" : ""}${figureSelection ? " and the selected original figure" : ""}.`;
         exceptionStatus = "awaiting_confirmation";
       } else {
         if (exception.category === "question_allocation_pairing_ambiguous") {

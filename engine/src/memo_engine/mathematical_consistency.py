@@ -12,6 +12,8 @@ MAX_INPUT_LENGTH = 512
 MAX_TOKENS = 128
 MAX_NESTING_DEPTH = 16
 MAX_FACTORIAL_OPERAND = 20
+MAX_EXPONENT = 12
+MAX_POWER_BITS = 4096
 MAX_CHECKS = 512
 
 CHECKED_PASS = "checked_pass"
@@ -160,7 +162,7 @@ def _tokens(value: str) -> list[_Token]:
             token = match.group(0)
             result.append(_Token("number", token))
             index += len(match.group(0))
-        elif char in "+-*/()!%":
+        elif char in "+-*/^()!%":
             result.append(_Token(char, char))
             index += 1
         else:
@@ -233,7 +235,16 @@ class _NumericParser:
             self.index += 1
             value = self._unary()
             return value if token.kind == "+" else -value
-        return self._postfix()
+        value = self._postfix()
+        if self._peek("^") is None:
+            return value
+        self._take("^")
+        exponent = self._primary()
+        if exponent.denominator != 1 or not 0 <= exponent <= MAX_EXPONENT:
+            raise _UnsupportedExpression("exponent_limit")
+        if max(value.numerator.bit_length(), value.denominator.bit_length()) * exponent > MAX_POWER_BITS:
+            raise _UnsupportedExpression("power_size_limit")
+        return value ** int(exponent)
 
     def _postfix(self) -> Fraction:
         value = self._primary()
@@ -366,6 +377,44 @@ def check_expression(
         "relations": relations,
         "calculated_value": _fraction_text(values[-1]),
     }, values[-1])
+
+
+_ASSIGNMENT = re.compile(r"^([a-zA-Z](?:_\{?\d+\}?)?)\s*(?:=|≈|\\approx)\s*(.+)$")
+
+
+def check_numeric_assignments(lines: list[str]) -> list[dict[str, Any]]:
+    """Check adjacent displays of a numeric calculation and its named result."""
+    checks: list[dict[str, Any]] = []
+    previous: tuple[str, Fraction] | None = None
+    for line in lines:
+        match = _ASSIGNMENT.fullmatch(line.strip())
+        if match is None:
+            previous = None
+            continue
+        name, rhs = match.groups()
+        currency = re.match(r"^(?:\\text\{R\}|R)\s*(?=\d)", rhs)
+        if currency:
+            rhs = rhs[currency.end():]
+            # Remove grouping only in a single well-formed Rand amount.
+            if re.fullmatch(r"\d{1,3}(?:(?:\s|\\,)\d{3})+(?:[.,]\d+)?", rhs):
+                rhs = re.sub(r"\s|\\,", "", rhs)
+        try:
+            normalized = _normalise_expression(rhs)
+            parts, operators = _split_chain(normalized)
+            value = _evaluate(parts[0]) if not operators else None
+        except _UnsupportedExpression:
+            value = None
+        if value is None:
+            previous = None
+        elif _literal_quantum(normalized) is None:
+            previous = (name, value)
+        else:
+            if previous and previous[0] == name:
+                passed, mode = _relation(previous[1], value, normalized, "=")
+                checks.append({"name": name, "formula_value": _fraction_text(previous[1]),
+                               "displayed_value": _fraction_text(value), "passed": passed, "mode": mode})
+            previous = None
+    return checks
 
 
 def check_canonical_mathematics(memo: dict[str, Any]) -> dict[str, Any]:

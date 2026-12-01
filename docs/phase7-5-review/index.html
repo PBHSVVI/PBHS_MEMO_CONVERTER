@@ -475,6 +475,7 @@ function isDescendantId(childId,parentId){
  return !!child&&!!parent&&child!==parent&&child.startsWith(parent+'.');
 }
 function normalizedQuestionId(value){const id=String(value??'').trim();return /^\d{1,2}(?:\.\d{1,2}){0,2}$/.test(id)?id:''}
+function parsedContentQuestionId(value){const id=String(value??'').trim();return /^\d{1,2}(?:\.\d{1,2}){0,3}$/.test(id)?id:''}
 function semanticCandidateTarget(value){const id=String(value??'').trim();return /^\d{1,2}(?:_\d{1,2}){0,2}__m\d+$/.test(id)?`semantic:${id}`:''}
 function reviewNumberingMembers(patch){
  if(patch?.operation==='rename_question_family')return patch.numbering_members||[];
@@ -757,7 +758,17 @@ function waitsForSavedNumbering(item,list,targets){
   &&s.rendered_asset_ref===pending[0].rendered_asset_ref);
 }
 function actionableReviewQueue(list,staged=[],parentDone=new Set(),projection=null){
- const source=(Array.isArray(list)?list:[]).filter(item=>!item?.non_actionable),targets=stagedTargetSet(staged,projection);
+ const rows=Array.isArray(list)?list:[];
+ const converterChecks=new Set(rows.filter(item=>item?.category==='source_guideline_unverified').map(item=>String(item.affected_id||'')));
+ const sourceDecisions=new Set(rows.filter(item=>item?.category==='source_marking_clarification').map(item=>String(item.affected_id||'')));
+ const source=rows.filter(item=>{
+  if(item?.non_actionable||(item?.category==='source_guideline_unverified'&&!item.suggestions?.some(hint=>hint.clarification)))return false;
+  const id=String(item.affected_id||'');
+  if(item.category==='item_total_mismatch'&&(converterChecks.has(id)||sourceDecisions.has(id)))return false;
+  if(item.category==='document_total_mismatch'&&(converterChecks.size||sourceDecisions.size))return false;
+  if(item.category==='question_total_mismatch'&&[...converterChecks,...sourceDecisions].some(q=>q===id||q.startsWith(id+'.')))return false;
+  return true;
+ }),targets=stagedTargetSet(staged,projection);
  const unstaged=source.filter(item=>!exceptionCoveredByTargets(item,targets)
   &&!waitsForSavedNumbering(item,source,targets)&&!parentDone.has(exceptionTargetKey(item)));
  const ordered=unstaged.filter(item=>!isDependent(item,unstaged,staged,targets)).sort(compareReviewItems);
@@ -836,6 +847,7 @@ function restoreDraft(ex){
 
 function flattenNormalized(normalized){
  const content=normalized?.content||{},units=content.units;
+ if(Array.isArray(content.document_map?.blocks))return content.document_map.blocks.map((block,index)=>({index,cells:[String(block.text||'')],combined:String(block.text||'')}));
  if(!Array.isArray(units))return (content.pages||[]).map((p,i)=>({index:i,cells:[String(p.effective_text||p.text||'')],combined:String(p.effective_text||p.text||'')}));
  const blocks=[];let idx=0;
  for(const unit of units){
@@ -847,7 +859,7 @@ function flattenNormalized(normalized){
 async function ensureNormalized(){if(normalizedCache)return normalizedCache;normalizedCache=await jsonFile(`${user.id}/${jobId}/internal/normalized.json`);return normalizedCache}
 async function ensureStructure(){if(structureCache)return structureCache;structureCache=await jsonFile(`${user.id}/${jobId}/internal/structure.json`);return structureCache}
 async function ensureVisualEvidence(){if(visualEvidenceCache)return visualEvidenceCache;visualEvidenceCache=await jsonFile(`${user.id}/${jobId}/internal/visual/evidence.json`);return visualEvidenceCache}
-function questionOccurrenceLabel(question,index,total){const page=question?.source_page??question?.page_number??question?.page,heading=question?.source_heading_major??majorQuestionId(question?.question_id),where=page!=null?`page ${page}`:'source location unavailable';return `${question?.question_id||'Question'} — Question ${heading||'?'} — ${where}`}
+function questionOccurrenceLabel(question,index,total){const page=question?.source_page??question?.page_number??question?.page,logical=question?.source_logical_page,heading=question?.source_heading_major??majorQuestionId(question?.question_id),where=page==null?'source location unavailable':logical&&logical!==page?`printed page ${logical} (PDF page ${page})`:`page ${page}`;return `${question?.question_id||'Question'} — Question ${heading||'?'} — ${where}`}
 function stagedPatchForQuestion(question){return currentProjection?.find(row=>row.question===question)?.content||effectiveCorrectionForQuestion(question)}
 async function renderManualQuestionNavigator(){
  const structure=await ensureStructure(),questions=structure?.questions||[],select=$('#manualQuestionSelect');
@@ -1085,8 +1097,11 @@ function relatedQuestionGroups(target,structure){
 function visualEvidenceCandidates(ex,structure){
  const candidates=[];let order=0;
  const add=(item,associationRank)=>{const asset=String(item?.rendered_asset_ref||'');if(!validVisualAsset(asset))return;const page=Number(item?.page??item?.source_page??item?.source_ref?.page),readings=visualDistinctValues([...(Array.isArray(item?.transcriptions)?item.transcriptions:[]),item?.transcription,item?.raw_transcription]),regionRank=asset.includes('/regions/')?0:asset.includes('/pages/')?2:1;candidates.push({asset,page:Number.isInteger(page)&&page>0?page:null,readings,rank:associationRank+regionRank,order:order++})};
- for(const item of Array.isArray(ex?.suggestions)?ex.suggestions:[])add(item,0);
- const groups=relatedQuestionGroups(reviewQuestionId(ex),structure);groups.forEach((questions,groupIndex)=>questions.forEach(question=>{for(const item of Array.isArray(question?.visual_evidence)?question.visual_evidence:[])add(item,10+groupIndex*10);for(const item of Array.isArray(question?.visual_solution_segments)?question.visual_solution_segments:[])add(item,10+groupIndex*10+1)}));
+ for(const item of Array.isArray(ex?.suggestions)?ex.suggestions:[]){
+  add(item,0);
+  for(const occurrence of item?.occurrences||[])add({rendered_asset_ref:occurrence.source_region_asset,source_page:occurrence.source_page},0);
+ }
+ const groups=relatedQuestionGroups(reviewQuestionId(ex),structure);groups.forEach((questions,groupIndex)=>questions.forEach(question=>{add({rendered_asset_ref:question.source_region_asset,source_page:question.source_page},9+groupIndex*10);for(const item of Array.isArray(question?.visual_evidence)?question.visual_evidence:[])add(item,10+groupIndex*10);for(const item of Array.isArray(question?.visual_solution_segments)?question.visual_solution_segments:[])add(item,10+groupIndex*10+1)}));
  candidates.sort((a,b)=>a.rank-b.rank||a.order-b.order);const byAsset=new Map();for(const item of candidates){const existing=byAsset.get(item.asset);if(existing){existing.readings=visualDistinctValues([...existing.readings,...item.readings]);if(existing.page===null&&item.page!==null)existing.page=item.page}else byAsset.set(item.asset,{...item})}return [...byAsset.values()]
 }
 function visualQuestionContext(question){const evidence=Array.isArray(question?.visual_evidence)?question.visual_evidence:[],segments=Array.isArray(question?.visual_solution_segments)?question.visual_solution_segments:[],previews=distinctValues([...segments.map(item=>item?.text),...evidence.map(item=>item?.transcription??item?.normalized_math)]).slice(0,3);return {evidence_count:evidence.length,solution_count:segments.length,previews}}
@@ -1123,7 +1138,7 @@ async function renderVisualEvidenceCrop(ex,focus,occurrence=null){
  const suggestions=[...(ex.suggestions||[]),...currentActive.filter(row=>row.id!==ex.id&&companionIds.has(row.id)
   &&matchingReviewOccurrence(row,ex)).flatMap(row=>row.suggestions||[])];
  let candidates=visualEvidenceCandidates({...ex,suggestions},projectedSourceStructure(structure));
- const association=visualAssociationModel(ex,structure),occurrencePage=Number(occurrence?.source_page);if(Number.isInteger(occurrencePage)&&occurrencePage>0)candidates=candidates.filter(candidate=>candidate.page===occurrencePage);if(!candidates.length)return false;let index=0;
+ const association=visualAssociationModel(ex,structure),occurrencePage=Number(occurrence?.source_page),showBoth=ex?.category==='duplicate_question_identifier'&&suggestions.some(item=>item?.occurrences?.filter(row=>validVisualAsset(row.source_region_asset)).length>=2);if(!showBoth&&Number.isInteger(occurrencePage)&&occurrencePage>0)candidates=candidates.filter(candidate=>candidate.page===occurrencePage);if(!candidates.length)return false;let index=0;
  const show=async next=>{index=(next+candidates.length)%candidates.length;const candidate=candidates[index],path=`${user.id}/${jobId}/${candidate.asset}`,result=await sb.storage.from('memo-files').download(path);if(result.error)throw result.error;focus.innerHTML='';const url=URL.createObjectURL(result.data),label=document.createElement('div'),image=document.createElement('img');label.className='visualCropLabel';label.textContent=association?`${association.current_question?`Current Question ${association.current_question} · `:''}Source label ${association.source_label||'unlabelled'} · ${association.current_major?`Question ${association.current_major} · `:''}page ${association.page}`:ex?.decision_group?.kind==='numbering'?`Page ${ex.decision_group.page} · Question ${ex.decision_group.heading}`:`${reviewSourceLabel(ex,candidate.page)}`;image.className='visualCrop';image.src=url;image.alt='Focused handwritten or visual memo evidence';image.onload=()=>URL.revokeObjectURL(url);focus.append(label);if(candidate.readings.length){const reading=document.createElement('div');reading.className='visualReading';reading.textContent=`Model readings from this one source region: ${candidate.readings.join(' • ')}`;focus.append(reading)}focus.append(image);if(candidates.length>1){const pager=document.createElement('div'),previous=document.createElement('button'),position=document.createElement('span'),nextButton=document.createElement('button');pager.className='evidencePager';previous.className=nextButton.className='secondary';previous.textContent='Previous evidence';nextButton.textContent='Next evidence';position.textContent=`Evidence ${index+1} of ${candidates.length}`;previous.onclick=()=>show(index-1);nextButton.onclick=()=>show(index+1);pager.append(previous,position,nextButton);focus.append(pager)}};
  await show(0);return true;
 }
@@ -1568,7 +1583,62 @@ function renderHistoryDecision(ex){
  const later=document.createElement('button');later.className='secondary';later.id='reviewLater';later.textContent='Review later';
  later.onclick=teacherAction(()=>skipCurrentReview());host.append(later);
 }
+function sourceFigureSelection(){
+ const data=$('#sourceFigureSelection')?.dataset.selection;
+ return data?JSON.parse(data):null;
+}
+function prepareSourceFigurePicker(options,onSelection){
+ const host=$('#sourceFigureSelection'),select=$('#sourceFigureChoice'),preview=$('#sourceFigurePreview'),hint=$('#sourceFigureHint');
+ let active=null,serial=0;
+ function update(bounds){
+  delete host.dataset.selection;preview.querySelector('.selectedSourceFigure')?.remove();
+  if(bounds[2]-bounds[0]<10||bounds[3]-bounds[1]<10){hint.textContent='Drag across the complete figure, including its labels.';onSelection(false);return}
+  const region=document.createElement('span');region.className='selectedSourceFigure';
+  Object.assign(region.style,{position:'absolute',pointerEvents:'none',border:'2px solid #204d81',background:'#204d8122',left:`${bounds[0]/10}%`,top:`${bounds[1]/10}%`,width:`${(bounds[2]-bounds[0])/10}%`,height:`${(bounds[3]-bounds[1])/10}%`});
+  preview.append(region);host.dataset.selection=JSON.stringify({path:active.path,bounds});hint.textContent='Figure selected. Review the change before saving.';onSelection(true);
+ }
+ async function load(){
+  const turn=++serial;active=options[Number(select.value)];delete host.dataset.selection;onSelection(false);preview.replaceChildren();
+  hint.textContent='Loading source image…';
+  if(!validVisualAsset(active.path))throw Error('This source image is unavailable.');
+  const response=await sb.storage.from('memo-files').download(`${user.id}/${jobId}/${active.path}`);
+  if(!host.isConnected||turn!==serial)return;
+  if(response.error)throw response.error;
+  const image=document.createElement('img'),url=URL.createObjectURL(response.data);
+  image.alt='Original figure source';image.id='sourceFigureImage';image.src=url;image.style.cssText='width:100%;display:block;touch-action:none;cursor:crosshair';
+  image.onload=()=>URL.revokeObjectURL(url);preview.append(image);
+  hint.textContent='Drag a rectangle around the figure, including axes and labels.';
+  function position(event){const box=image.getBoundingClientRect(),owned=active.owned_bounds;
+   return [Math.max(owned[0],Math.min(owned[2],Math.round((event.clientX-box.left)*1000/box.width))),Math.max(owned[1],Math.min(owned[3],Math.round((event.clientY-box.top)*1000/box.height)))];}
+  let start=null;
+  image.onpointerdown=event=>{if(event.button!==0)return;event.preventDefault();image.setPointerCapture(event.pointerId);start=position(event)};
+  image.onpointerup=event=>{if(!start)return;const stop=position(event);update([Math.min(start[0],stop[0]),Math.min(start[1],stop[1]),Math.max(start[0],stop[0]),Math.max(start[1],stop[1])]);start=null};
+  image.onpointercancel=()=>{start=null};
+ }
+ const open=()=>load().catch(()=>{hint.textContent='Could not open this part of the source. Try the other view.'});
+ select.onchange=open;open();
+}
 function renderTeacherDecision(ex,structure,normalized){
+ if(['source_marking_clarification','source_guideline_unverified'].includes(ex.category)&&ex.suggestions?.some(hint=>hint.clarification)){
+  const host=$('#decisionCard'),clarification=ex.suggestions?.find(item=>item.clarification)?.clarification;
+  const routes=clarification?.routes||[];
+  const options=clarification?.figure_options||[],printed=clarification?.printed_marks;
+  const solutions=routes.flatMap((route,index)=>[...(index?['OR']:[]),...route.lines.map(line=>line.latex||line.text)]);
+  const marks=routes.flatMap((route,index)=>[...(index?['OR']:[]),...route.lines.flatMap(line=>line.awards.map(award=>`1${award.code} ${award.criterion}${award.condition?` (${award.condition})`:''}${(award.from_questions||[]).map(q=>` (CA from ${q})`).join('')}`))]).join('\n');
+  const working=routes.map(route=>route.lines.map(line=>line.text||line.latex).filter(Boolean).join('\n')).join('\n\nOR\n\n');
+  const figureOnly=!routes.length&&options.length&&printed==null;
+  const validScheme=routes.length>0&&routes.every(route=>route.lines.reduce((n,line)=>n+line.awards.length,0)===printed);
+  host.innerHTML=`<h3>Check Question ${esc(ex.affected_id)}</h3>${printed==null?'':`<p><b>Printed allocation</b> · ${esc(printed)} marks</p>`}<p>${esc(clarification?.reason||ex.message)}</p>${clarification?.recommendation?`<p>${esc(clarification.recommendation)}</p>`:''}${routes.length?`<b>${clarification.verified_working?'Working checked against the source':'Proposed working'}</b><pre>${esc(working)}</pre><b>Proposed marking</b><pre>${esc(marks)}</pre>`:''}${options.length?`<div id="sourceFigureSelection"><label for="sourceFigureChoice">Figure source</label><select id="sourceFigureChoice">${options.map((option,index)=>`<option value="${index}">${index?'Wider source view':'Focused source view'} · page ${esc(option.page)}</option>`).join('')}</select><p id="sourceFigureHint" aria-live="polite"></p><div id="sourceFigurePreview" style="position:relative"></div></div>`:''}${validScheme||figureOnly?`<button class="primary" id="acceptDecision"${options.length?' disabled':''}>Review this suggestion</button>`:''}${figureOnly?'':'<button class="secondary" id="editDecision">Edit suggestion</button>'}<button class="secondary" id="reviewLater">Review later</button>`;
+  if(validScheme||figureOnly)$('#acceptDecision').onclick=teacherAction(button=>submitContent({target:ex.affected_id,questionText:'',solutionLines:solutions,markingText:marks},button));
+  if(!figureOnly)$('#editDecision').onclick=teacherAction(()=>{
+   manualEditTarget='';manualEditQuestion=null;
+   openTeacherEditor('content',{working:solutions.join('\n'),marking:marks});
+   $('#contentTarget').value=ex.affected_id;$('#contentTarget').readOnly=true;
+  });
+  if(options.length)prepareSourceFigurePicker(options,ready=>{const button=$('#acceptDecision');if(button)button.disabled=!ready});
+  $('#reviewLater').onclick=teacherAction(skipCurrentReview);
+  return;
+ }
  if(ex.category==='post_correction_history_conflict'){
   renderHistoryDecision(ex);
   return;
@@ -1655,7 +1725,7 @@ function renderTeacherDecision(ex,structure,normalized){
 }
 async function renderChoices(ex){
  currentCorrection=null;$('#recoveryPanel').classList.add('hide');$('#proposalPanel').classList.add('hide');$('#choices').classList.remove('hide');$('#typedText').value='';$('#numberingCurrent').value=normalizedQuestionId(ex?.affected_id);$('#numberingCorrect').value='';$('#photoInput').value='';$('#fileInput').value='';
- $('#contentTarget').value=normalizedQuestionId(reviewQuestionId(ex));$('#contentQuestion').value='';$('#contentSolution').value='';$('#contentMarking').value='';
+ $('#contentTarget').value=parsedContentQuestionId(reviewQuestionId(ex));$('#contentQuestion').value='';$('#contentSolution').value='';$('#contentMarking').value='';
  $('#manualNumbering').classList.toggle('hide',!allowNumberingTool(ex));
  const grouped=ex.category==='question_allocation_pairing_ambiguous',semantic=ex.category==='ambiguous_mark_semantics',visualAssociation=ex.category==='visual_evidence_association_uncertain',visualMarkChange=ex.category==='visual_mark_change_review',visualReview=String(ex.category||'').startsWith('visual_evidence_'),applicationFailure=String(ex.category||'').startsWith('correction_'),ids=grouped?compositeQuestionIds(ex.affected_id):[];
  $('.toolLabel').classList.toggle('hide',grouped||semantic||visualAssociation||visualMarkChange||applicationFailure);$('#correctionTool').classList.toggle('hide',grouped||semantic||visualAssociation||visualMarkChange||applicationFailure);
@@ -1869,10 +1939,10 @@ async function submitNumbering(){
  const typedText=`[[PBHS_NUMBERING_CORRECTION_V1]]\nCURRENT: ${model.current_id}\nCORRECT: ${model.correct_id}\n[[END_PBHS_NUMBERING_CORRECTION_V1]]`;
  await submitAndInterpret({job_id:jobId,exception_id:currentException.id,input_kind:'typed',typed_text:typedText,numbering_correction:{current_id:model.current_id,correct_id:model.correct_id,source_block_index:model.source_block_index,teacher_initiated:teacherInitiated}})
 }
-function parseStructuredMarking(text,{allowOr=false,profile=null}={}){
+function parseStructuredMarking(text,{allowOr=false,profile=null,sourceScheme=false}={}){
  const fragments=String(text||'').trim().split(/\n|;|\|/).map(value=>value.trim()).filter(Boolean),branches=[[]],allowed=new Set((profile?.choices||generalMathChoices).map(item=>item.code));if(!fragments.length)throw new Error('Enter at least one marking line.');
- for(const fragment of fragments){if(/^OR$/i.test(fragment)){if(!allowOr||!branches.at(-1).length)throw new Error('Put OR between two complete marking methods.');branches.push([]);continue}const match=fragment.match(/^(\d{1,2})\s*(S\s*(?:\/|-)?\s*R|CA|SF|AO|M|A|F|S|R)\b\s*(.+)$/i);if(!match)throw new Error(`Marking line not understood: "${fragment}". Use one entry such as 3A calculation.`);const count=Number(match[1]),rawCode=match[2].toUpperCase().replace(/\s+/g,''),code=['SR','S-R'].includes(rawCode)?'S/R':rawCode,descriptor=match[3].trim();if(count<1||count>10||!allowed.has(code)||!descriptor)throw new Error(`Marking code ${code} is not valid for this ordinary Mathematics context, or the description is missing.`);branches.at(-1).push({count,code,descriptor,source:`${count}${code} ${descriptor}`})}
- if(branches.some(branch=>!branch.length))throw new Error('Each OR branch needs a complete marking method.');const branchTotals=branches.map(branch=>{const conditional=branch.length>=2&&branch.every(point=>['A','CA'].includes(point.code)&&/\bcorrect\b/i.test(point.descriptor));return {total:conditional?Math.max(...branch.map(point=>point.count)):branch.reduce((sum,point)=>sum+point.count,0),conditional}});return {points:branches.flat(),total:branches.length>1?Math.max(...branchTotals.map(item=>item.total)):branchTotals[0].total,mode:branches.length>1?'alternative_max':(branchTotals[0].conditional?'conditional_accuracy':'additive')};
+ for(const fragment of fragments){if(/^OR$/i.test(fragment)){if(!allowOr||!branches.at(-1).length)throw new Error('Put OR between two complete marking methods.');branches.push([]);continue}const match=fragment.match(/^(\d{1,2})\s*(S\s*(?:\/|-)?\s*R|CA|SF|AO|M|A|F|S|R)\b\s*(.+)$/i);if(!match)throw new Error(`Marking line not understood: "${fragment}". Use one entry such as 3A calculation.`);const count=Number(match[1]),rawCode=match[2].toUpperCase().replace(/\s+/g,''),code=['SR','S-R'].includes(rawCode)?'S/R':rawCode,descriptor=match[3].trim();if(count<1||count>10||!allowed.has(code)||!descriptor)throw new Error(`Marking code ${code} is not valid for this ordinary Mathematics context, or the description is missing.`);branches.at(-1).push({count,code,descriptor,source:`${count}${code} ${descriptor}`,...(sourceScheme?{alternative:branches.length-1}:{})})}
+ if(branches.some(branch=>!branch.length))throw new Error('Each OR branch needs a complete marking method.');const branchTotals=branches.map(branch=>{const conditional=!sourceScheme&&branch.length>=2&&branch.every(point=>['A','CA'].includes(point.code)&&/\bcorrect\b/i.test(point.descriptor));return {total:conditional?Math.max(...branch.map(point=>point.count)):branch.reduce((sum,point)=>sum+point.count,0),conditional}});return {points:branches.flat(),total:branches.length>1?Math.max(...branchTotals.map(item=>item.total)):branchTotals[0].total,mode:branches.length>1?'alternative_max':(branchTotals[0].conditional?'conditional_accuracy':'additive')};
 }
 async function submitAllocations(){
  const rows=[...document.querySelectorAll('#allocationRows .allocationRow')],allocations=[],structure=await ensureStructure();if(!rows.length){status('The grouped question list is invalid. Refresh and reopen this review item.','warn');return}
@@ -1887,8 +1957,11 @@ async function submitContent(values=null,button=null){
  const questionText=String(values?.questionText??$('#contentQuestion').value).trim();
  const solutionLines=values?.solutionLines??$('#contentSolution').value.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
  const markingText=String(values?.markingText??$('#contentMarking').value).trim();
- if(!normalizedQuestionId(target))throw Error('Enter one valid question number, for example 11.2.1.');
- if(!questionText&&!solutionLines.length&&!markingText)throw Error('Enter the wording, working, or marking scheme you want to change.');
+ const sourceReview=currentException?.suggestions?.find(item=>item.clarification)?.clarification;
+ const figureSelection=sourceReview?.figure_options?.length?sourceFigureSelection():null;
+ if(!parsedContentQuestionId(target))throw Error('Enter one valid question number, for example 11.2.1.');
+ if(sourceReview?.figure_options?.length&&!figureSelection)throw Error('Select the complete figure on the source image.');
+ if(!questionText&&!solutionLines.length&&!markingText&&!figureSelection)throw Error('Enter the wording, working, or marking scheme you want to change.');
  const structure=await ensureStructure();
  const picked=values?.question??manualEditQuestion??currentException?.review_occurrence?.question;
  const selected=picked&&(picked.question_id===target||numberingForQuestion(picked,currentConfirmed)?.to===target)?picked:null;
@@ -1905,7 +1978,7 @@ async function submitContent(values=null,button=null){
   await submitAndInterpret({...scope,numbered_marking:payload},button);
   return;
  }
- const markPoints=markingText?parseStructuredMarking(markingText,{profile:ordinaryMathShorthandProfile(question,{})}).points:[];
+ const markPoints=markingText?parseStructuredMarking(markingText,{profile:ordinaryMathShorthandProfile(question,{}),allowOr:Boolean(sourceReview),sourceScheme:Boolean(sourceReview)}).points:[];
  if(currentException.category==='post_correction_source_decision'&&currentException.suggestions?.[0]?.teacher_decision==='consistent_accuracy'
    &&!markPoints.some(point=>point.code==='CA')){
   throw Error('Choose which marking point should use CA and describe what earlier work it follows.');
@@ -1913,6 +1986,7 @@ async function submitContent(values=null,button=null){
  await submitAndInterpret({...scope,content_correction:{
   target_id:target,source_block_index:question.source_block_index??null,question_text:questionText,
   solution_lines:solutionLines,mark_points:markPoints,teacher_initiated:manualEditTarget===question.question_id&&!!manualEditTarget,
+  ...(figureSelection?{figure_selection:figureSelection}:{}),
  }},button);
 }
 function childRepairEnvelope(target,replacement,total,markingText){return `[[PBHS_CHILD_REPAIR_V1]]\nCURRENT: ${target}\nCORRECT: ${replacement}\nTOTAL: ${total??''}\nMARKING:\n${markingText}\n[[END_PBHS_CHILD_REPAIR_V1]]`}
@@ -1933,7 +2007,8 @@ async function submitChildRepair(editor,visualMarkChangeResolution=null,button=n
  if(!editor){throw Error('This bounded item editor is unavailable for the current review.')}
  const target=String(editor.dataset.questionId||'').trim(),teacherInitiated=editor.dataset.teacherInitiated==='true';if(!teacherInitiated&&!boundedItemEditorAllowed(currentException,target)){throw Error('This review needs the dedicated correction editor shown above.')}
  const replacement=editor.querySelector('.childCorrectId').value.trim(),totalText=editor.querySelector('.childTotal').value.trim(),markingText=editor.querySelector('.childMarking').value.trim(),idPattern=/^\d{1,2}(?:\.\d{1,2}){0,2}$/;
- if(!idPattern.test(target)||!idPattern.test(replacement)){throw Error('Enter valid question numbers.')}
+ const existingParsedItem=teacherInitiated&&target===replacement&&questionOverride?.question_id===target&&parsedContentQuestionId(target);
+ if(!existingParsedItem&&(!idPattern.test(target)||!idPattern.test(replacement))){throw Error('Enter valid question numbers.')}
  const block=editor.dataset.sourceBlockIndex===''?null:Number(editor.dataset.sourceBlockIndex);
  const structure=await ensureStructure();
  const candidates=(structure.questions||[]).filter(q=>q.question_id===target&&(block===null||q.source_block_index===block));

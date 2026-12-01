@@ -26,6 +26,7 @@ from docx.shared import Inches, Mm, Pt
 from PIL import Image
 
 from .diagram_presentation import render_binary_tree
+from .math_notation import VISUAL_UNICODE_MATH, latex_commands
 from .presentation import decimal_comma, display_fractions, present_memo
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -34,7 +35,12 @@ M_NS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 RENDERER_VERSION = "phase9.2"
 RENDER_PROFILE = "PBHS_GDE_INTERNAL_V1"
 
-REQUIRED_GLYPHS = "∴≤≥≠±−×÷√∈∪∩∅∞∠⟂∥≅✓"
+REQUIRED_GLYPHS = "∴≤≥≠±−×÷√∈∪∩∅∞∠⟂∥≅ℝ✓"
+TEX_GLYPHS = {
+    **{latex_commands(latex)[0]: glyph for glyph, latex in VISUAL_UNICODE_MATH.items()
+       if glyph in REQUIRED_GLYPHS and glyph != "−"},
+    "sqrt": "√", "emptyset": "∅", "angle": "∠", "parallel": "∥", "cong": "≅",
+}
 
 
 class RenderingError(RuntimeError):
@@ -279,6 +285,7 @@ def _prepare_latex(latex: str) -> str:
         value.replace("−", "-")
         .replace("∪", r"\cup{}")
         .replace("∩", r"\cap{}")
+        .replace("ℝ", r"\mathbb{R}")
         .replace("∥", r"\parallel{}")
         .replace("∠", r"\angle{}")
         .replace("≅", r"\cong{}")
@@ -301,10 +308,39 @@ def _prepare_latex(latex: str) -> str:
     return value
 
 
+def _separate_math_lines(latex: str) -> list[str]:
+    """Split packed working at top-level semicolons, keeping coordinates and notes intact."""
+    parts = []
+    start = depth = 0
+    for index, character in enumerate(latex):
+        if index and latex[index - 1] == "\\":
+            continue
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+            if depth < 0:
+                return [latex]
+        elif character == ";" and depth == 0:
+            parts.append(latex[start:index].strip())
+            start = index + 1
+    parts.append(latex[start:].strip())
+    return parts if depth == 0 and all(parts) else [latex]
+
+
 def _math_display_parts(block: dict[str, Any]) -> list[tuple[str, str]]:
     math = block.get("math") or {}
     source = str(math.get("source_text") or "").strip()
     latex = str(math.get("canonical_latex") or "").strip()
+
+    lines = _separate_math_lines(latex)
+    if len(lines) > 1:
+        parts = []
+        for line in lines:
+            if parts:
+                parts.append(("text", "\n"))
+            parts.extend(_math_display_parts({"math": {"source_text": line, "canonical_latex": line}}))
+        return parts
 
     if re.match(r"^∴\s*[A-Za-z]{3,}\b", source) and latex.startswith("∴"):
         return [("text", source)]
@@ -628,7 +664,9 @@ def _figure_display_crop(image: Image.Image, figure: dict[str, Any]) -> tuple[in
         return None
     x0, y0, x1, y1 = bounds
     scale_x, scale_y = image.width / (x1 - x0), image.height / (y1 - y0)
-    padding = 8
+    # The teacher chose the display frame. Padding could reintroduce the
+    # surrounding source text or moderation marks they excluded.
+    padding = 0 if figure.get("teacher_confirmed_crop") is True else 8
     left = max(x0, owned[0], evidence[0] - padding)
     top = max(y0, owned[1], evidence[1] - padding)
     right = min(x1, owned[2], evidence[2] + padding)
@@ -747,6 +785,11 @@ def _descriptor(mark: dict[str, Any]) -> str:
         value = re.sub(r"(?i)^correct (answer|result)\s*[:,]\s*", r"\1 ", value)
         value = re.sub(r"(?i)^Identifies\s+", "Identify ", value)
         value = re.sub(r"(?i)^(?:states that|explains that)\s+", "", value)
+        value = re.sub(
+            r"(?i)\s*\((?:as shown in the teacher[’']s working|award for the correct (?:value|coefficient)"
+            r"(?: of [a-z])?)\.?\)\s*(?=\(CA\b|$)",
+            " ", value,
+        ).strip()
         value = value[:1].upper() + value[1:]
     if mark_type == "consistent_accuracy":
         # Model values are examples of the evaluated step. Preserve any
@@ -754,7 +797,20 @@ def _descriptor(mark: dict[str, Any]) -> str:
         numeric = re.fullmatch(r"(?i)(?:correct\s+)?(?:answer|result)\s*[:=]?\s+([\d.,]+%?)\.?(?:\s*\(CA\))?", value)
         if numeric:
             value = f"Correct follow-through (model result {numeric[1].rstrip('.')})"
-        if "(CA)" not in value.upper():
+        if re.search(r"(?i)\(CA\s+from\b", value):
+            value = re.sub(r"(?i)\s*\(valid follow-through\)(?=\s*\(CA\s+from\b)", "", value)
+            value = re.sub(r"(?i)\s*\(CA\)(?=\s*\(CA\s+from\b)", "", value)
+            if confirmed:
+                follow_through = re.fullmatch(
+                    r"(.+?), using \d+ students out of \d+\. "
+                    r"\(Allow the explicitly annotated CA for a valid result consequential on "
+                    r"the student[’']s (.+?) in [Qq]?(\d+(?:\.\d+)+)\.\) \(CA from \3\)",
+                    value, re.IGNORECASE,
+                )
+                if follow_through:
+                    instruction, evidence, dependency = follow_through.groups()
+                    value = f"{instruction} from the learner’s {evidence} (CA from {dependency})"
+        elif "(CA)" not in value.upper():
             value = (value or "Answer") + " (CA)"
     return value or mark_type.replace("_", " ")
 
@@ -909,7 +965,7 @@ def _format_duration(duration_minutes: int) -> str:
     return f"{minutes} MINUTES"
 
 
-def _cover(document: Document, canonical: dict[str, Any], page_count: int | None) -> None:
+def _cover(document: Document, canonical: dict[str, Any], page_count: int | None, *, review_draft: bool = False) -> None:
     meta = canonical.get("document_metadata", {})
     marks = canonical.get("totals", {}).get("computed")
     duration = meta.get("duration_minutes")
@@ -936,7 +992,16 @@ def _cover(document: Document, canonical: dict[str, Any], page_count: int | None
         _add_text(p, str(text).upper(), bold=True, size=size)
 
     p = document.add_paragraph(); _format_paragraph(p, before=19, after=3)
-    _add_text(p, f"MARKS: {marks}", bold=True, size=10)
+    if review_draft:
+        expected = canonical["totals"]["expected"]
+        _add_text(p, "PRIVATE REVIEW DRAFT — INCOMPLETE", bold=True, size=10)
+        p = document.add_paragraph(); _format_paragraph(p, after=3)
+        _add_text(p, f"VERIFIED MARKS: {marks} OF {expected}", bold=True, size=10)
+        p = document.add_paragraph(); _format_paragraph(p, after=3)
+        pending = ", ".join(canonical["audit"]["private_review_draft"]["pending_questions"])
+        _add_text(p, f"Working or marking criteria pending for: {pending}.", size=10)
+    else:
+        _add_text(p, f"MARKS: {marks}", bold=True, size=10)
     if duration is not None:
         p = document.add_paragraph(); _format_paragraph(p, after=1)
         _add_text(p, f"TIME: {_format_duration(int(duration))}", bold=True, size=10)
@@ -1085,8 +1150,11 @@ def render_docx(
     *,
     page_count: int | None = None,
     supplemental_assets: dict[str, tuple[bytes, str]] | None = None,
+    private_review_draft: bool = False,
 ) -> dict[str, Any]:
-    if canonical.get("status") != "render_ready":
+    draft = (private_review_draft and canonical.get("status") == "needs_review"
+             and bool((canonical.get("audit", {}).get("private_review_draft") or {}).get("pending_questions")))
+    if canonical.get("status") != "render_ready" and not draft:
         raise RenderingError("RENDER_INPUT_NOT_READY", "The canonical memo is not render-ready.")
     if canonical.get("render_profile") != RENDER_PROFILE:
         raise RenderingError("RENDER_PROFILE_UNSUPPORTED", "The selected renderer profile is not supported by Phase 6.")
@@ -1098,7 +1166,7 @@ def render_docx(
     document = Document()
     _set_doc_defaults(document)
     _configure_section(document, canonical)
-    _cover(document, canonical, page_count)
+    _cover(document, canonical, page_count, review_draft=draft)
     _notes(document)
     document.add_page_break()
 
@@ -1246,13 +1314,21 @@ def pdf_page_count(pdf_path: str | Path) -> int:
 
 def _memo_required_glyphs(canonical: dict[str, Any]) -> list[str]:
     visible: list[str] = []
-    for block in _iter_blocks(canonical):
+    for block in _iter_blocks(present_memo(canonical)):
         if block.get("type") in {"prose", "note", "label"}:
             visible.append(str(block.get("text") or ""))
         elif block.get("type") == "math":
-            math = block.get("math") or {}
-            visible.append(str(math.get("source_text") or ""))
-            visible.append(str(math.get("plain_text") or ""))
+            # Only the display parts go into Word. The source transcription can
+            # mention additional symbols while describing the answer.
+            for kind, value in _math_display_parts(block):
+                visible.append(value)
+                if kind == "math":
+                    math_expression = re.sub(r"\\text\{[^{}]*\}", "", value)
+                    visible.extend(TEX_GLYPHS.get(command, "") for command in latex_commands(math_expression))
+                    if "-" in math_expression:
+                        visible.append("−")
+                    if r"\mathbb{R}" in math_expression:
+                        visible.append("ℝ")
     text = "\n".join(visible)
     glyphs = [glyph for glyph in REQUIRED_GLYPHS if glyph in text]
     # Every scored memo renders check marks even when the source did not contain them.
@@ -1394,6 +1470,7 @@ def render_outputs(
     output_dir: str | Path,
     *,
     supplemental_assets: dict[str, tuple[bytes, str]] | None = None,
+    private_review_draft: bool = False,
 ) -> dict[str, Any]:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1403,7 +1480,7 @@ def render_outputs(
     # the final PDF. Second pass writes the cover extent and exports again.
     draft_preflight = render_docx(
         canonical, source_bytes, docx_path, page_count=None,
-        supplemental_assets=supplemental_assets,
+        supplemental_assets=supplemental_assets, private_review_draft=private_review_draft,
     )
     if not draft_preflight["passed"]:
         raise RenderingError("RENDER_DOCX_PREFLIGHT_FAILED", "The generated DOCX failed structural preflight.")
@@ -1412,7 +1489,7 @@ def render_outputs(
 
     final_preflight = render_docx(
         canonical, source_bytes, docx_path, page_count=pages,
-        supplemental_assets=supplemental_assets,
+        supplemental_assets=supplemental_assets, private_review_draft=private_review_draft,
     )
     if not final_preflight["passed"]:
         raise RenderingError("RENDER_DOCX_PREFLIGHT_FAILED", "The final DOCX failed structural preflight.")
@@ -1423,7 +1500,7 @@ def render_outputs(
         pages = final_pages
         final_preflight = render_docx(
             canonical, source_bytes, docx_path, page_count=pages,
-            supplemental_assets=supplemental_assets,
+            supplemental_assets=supplemental_assets, private_review_draft=private_review_draft,
         )
         pdf_path = convert_docx_to_pdf(docx_path, output_dir)
         final_pages = pdf_page_count(pdf_path)

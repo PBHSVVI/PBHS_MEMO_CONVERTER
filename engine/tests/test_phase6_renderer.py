@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 from docx import Document
 
 from engine.src.memo_engine.cli import fail_processing_job
+from engine.src.memo_engine.presentation import _wrap_as_prose
 from engine.src.memo_engine.renderer import (
     M_NS,
     RENDER_PROFILE,
@@ -24,11 +25,26 @@ from engine.src.memo_engine.renderer import (
     _extract_pandoc_math_bank,
     _math_bank_markers,
     _math_display_parts,
+    _memo_required_glyphs,
     _pandoc_math_bank,
     _prepare_latex,
+    _separate_math_lines,
     _same_marking_scheme,
     render_outputs,
 )
+
+
+def test_packed_working_breaks_between_equations_but_not_inside_coordinates_or_intervals():
+    latex = r"A(-4;0);x\in(-\infty;4];\frac{1}{2}=0{,}5"
+    assert _separate_math_lines(latex) == [r"A(-4;0)", r"x\in(-\infty;4]", r"\frac{1}{2}=0{,}5"]
+    assert _math_display_parts({"math": {"canonical_latex": latex}}).count(("text", "\n")) == 2
+
+
+def test_shared_sentence_with_inline_variable_names_wraps_as_prose():
+    source = "Two events A and B are independent. Use P(A) = 0,4."
+    display = {"type": "math", "math": {"source_text": source}}
+    _wrap_as_prose(display, shared_context=True)
+    assert display == {"type": "prose", "text": source}
 
 
 def _mark(mark_type: str = "answer", descriptor: str = "answer") -> dict:
@@ -289,6 +305,29 @@ class Phase6RendererTests(unittest.TestCase):
 
     def test_mean_uses_a_native_overline(self) -> None:
         self.assertEqual(_prepare_latex(r"\bar{x}=35{,}9"), r"\overline{x}=35{,}9")
+
+    def test_real_number_set_after_membership_renders_natively(self) -> None:
+        canonical = _canonical()
+        block = canonical["questions"][0]["items"][0]["alternatives"][0]["blocks"][0]
+        expression = r"t\inℝ, t\neq 0"
+        block["math"].update(source_text=expression, canonical_latex=expression)
+        prepared = r"t\in\mathbb{R}, t\neq 0"
+        self.assertEqual(_all_math_variants(canonical), [prepared])
+        if shutil.which("pandoc"):
+            equation, = _pandoc_math_bank(canonical)[prepared]
+            self.assertTrue(any(
+                run.findtext(f"{{{M_NS}}}t") == "R"
+                and run.find(f".//{{{M_NS}}}scr[@{{{M_NS}}}val='double-struck']") is not None
+                for run in equation.findall(f"{{{M_NS}}}r")
+            ))
+
+    def test_pdf_expects_glyphs_from_formatted_working_not_its_source_description(self) -> None:
+        canonical = _canonical()
+        block = canonical["questions"][0]["items"][0]["alternatives"][0]["blocks"][0]
+        block["math"].update(source_text="Solve the source inequality x ≥ y.", canonical_latex=r"-3\leq t\leq 2")
+        self.assertEqual(set(_memo_required_glyphs(canonical)), {"−", "≤", "✓"})
+        block["math"]["canonical_latex"] = r"t\geq 2"
+        self.assertEqual(set(_memo_required_glyphs(canonical)), {"≥", "✓"})
 
     def test_q7_2_trigonometric_parentheses_remain_native_math(self) -> None:
         cases = [

@@ -87,6 +87,35 @@ def test_descriptor_cleanup_requires_confirmation_and_preserves_award_conditions
           "consistent_accuracy": {"enabled": True, "dependency_item_ids": ["i_previous"]}}
     assert _descriptor(ca) == "Correct follow-through (model result 42) (CA)"
     assert ca["consistent_accuracy"]["dependency_item_ids"] == ["i_previous"]
+    verified_ca = {**ca, "descriptor": "Determine the coefficient (as shown in the teacher’s working) (CA) (CA from 4.1.1)",
+                   "marking_provenance": {"origin": "constructed_verified", "verification_id": "verified"}}
+    assert _descriptor(verified_ca) == "Determine the coefficient (CA from 4.1.1)"
+    model_example = ("Probability of taking both, using 13 students out of 25. "
+                     "(Allow the explicitly annotated CA for a valid result consequential on "
+                     "the student's intersection entry in 12.2.) (CA from 12.2)")
+    assert _descriptor({**verified_ca, "descriptor": model_example}) == (
+        "Probability of taking both from the learner’s intersection entry (CA from 12.2)"
+    )
+    multi_dependency = model_example.replace("CA from 12.2", "CA from 12.3")
+    assert _descriptor({**verified_ca, "descriptor": multi_dependency}) == multi_dependency
+
+
+def test_rendering_omits_interpreter_observations_and_keeps_marking_instructions():
+    def note(text):
+        return {"type": "prose", "text": f"Note — {text}", "source_content_role": "visual_answer",
+                "visual_evidence_ids": ["original-source"]}
+
+    observation = note("The four pink ticks are clearly visible.")
+    instruction = note("If the answer lacks a conclusion, deduct one mark.")
+    no_penalty = note("Do not deduct a mark for an equivalent fraction.")
+    teacher_instructions = {"type": "prose", "text": "Note — The common factor must be nonzero."}
+    working = _equation("x=0")
+    verified = {**_item(working, observation, instruction, no_penalty, teacher_instructions),
+                "primary_source_proof": {"verified": True}}
+    unverified = _item(observation)
+    display, unchanged = _display(verified, unverified)
+    assert display["alternatives"][0]["blocks"] == [working, instruction, no_penalty, teacher_instructions]
+    assert unchanged["alternatives"][0]["blocks"] == [observation]
 
 
 def test_verified_probability_tree_has_all_edges_and_retains_original_evidence():
@@ -119,6 +148,7 @@ def test_display_crop_stays_within_confirmed_ownership():
               "crop_bounds": [10, 20, 110, 120], "owned_bbox": [20, 30, 100, 110],
               "evidence_bbox_union": [21, 40, 95, 99]}
     assert _figure_display_crop(image, figure) == (20, 24, 180, 174)
+    assert _figure_display_crop(image, {**figure, "teacher_confirmed_crop": True}) == (22, 40, 170, 158)
     assert _figure_display_crop(image, {**figure, "evidence_bbox_union": [11, 40, 95, 99]}) is None
 
 

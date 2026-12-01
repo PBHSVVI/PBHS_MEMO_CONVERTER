@@ -24,6 +24,10 @@ from .visual_coordinates import openai_crop_pixels
 API_ROOT = "https://api.openai.com/v1"
 VISUAL_OUTPUT_LIMIT = 6250
 SEMANTIC_OUTPUT_LIMIT = 2048
+GUIDELINE_OUTPUT_LIMIT = 8192
+PRIMARY_OUTPUT_LIMITS = {"primary": 12_288, "moderation": 9_216, "verification": 8_192}
+# Grouped moderation can return complete replacement schemes for several items.
+SOURCE_GROUP_MODERATION_LIMIT = 16_384
 # Standard, ordinary-context USD per million tokens, expressed as nUSD per token.
 INPUT_RATE, CACHED_RATE, CACHE_WRITE_RATE, OUTPUT_RATE = 100, 10, 125, 500
 
@@ -59,6 +63,8 @@ def _transport_schema(schema: dict[str, Any]) -> dict[str, Any]:
         value["properties"] = {key: _transport_schema(item) for key, item in value["properties"].items()}
     if "items" in value:
         value["items"] = _transport_schema(value["items"])
+    if "anyOf" in value:
+        value["anyOf"] = [_transport_schema(item) for item in value["anyOf"]]
     if isinstance(value.get("type"), list):
         types = value.pop("type")
         return {"anyOf": [{"type": kind, **(value if kind != "null" else {})} for kind in types]}
@@ -77,6 +83,72 @@ def _image_token_ceiling(image: bytes) -> int:
     if patches > 30_000:
         raise ProviderError("OPENAI_IMAGE_LIMIT", "The question crop exceeds the bounded image size.")
     return patches * 2 + 2048
+
+
+def _input_ceiling(prompt: str, transport_schema: dict[str, Any], image: bytes | None) -> int:
+    text_ceiling = len(prompt.encode("utf-8")) + len(json.dumps(transport_schema).encode("utf-8")) + 2048
+    return text_ceiling + (_image_token_ceiling(image) if image is not None else 0)
+
+
+def complete_guideline_ceiling(prompt: str, schema: dict[str, Any], crop: bytes) -> int:
+    return _input_ceiling(prompt, _transport_schema(schema), crop) * CACHE_WRITE_RATE + GUIDELINE_OUTPUT_LIMIT * OUTPUT_RATE
+
+
+def primary_request_ceiling(stage: str, prompt: str, schema: dict[str, Any], crop: bytes, *, extra_bytes=0) -> int:
+    return ((_input_ceiling(prompt, _transport_schema(schema), crop) + extra_bytes) * CACHE_WRITE_RATE
+            + PRIMARY_OUTPUT_LIMITS[stage] * OUTPUT_RATE)
+
+
+def _source_group_limits(stage, allowed_input, images):
+    output = SOURCE_GROUP_MODERATION_LIMIT if stage == "moderation" else PRIMARY_OUTPUT_LIMITS[stage]
+    return allowed_input + sum(_image_token_ceiling(image) for image, _ in images), output
+
+
+def source_group_ceiling(stage, prompt, schema, images, *, extra_bytes=0):
+    allowed, output = _source_group_limits(stage, _input_ceiling(prompt, _transport_schema(schema), None) + extra_bytes, images)
+    return allowed * CACHE_WRITE_RATE + output * OUTPUT_RATE
+
+
+def _completed_group_members(messages, schema):
+    """Read only complete, schema-valid top-level items in a truncated JSON object."""
+    chunks = [part["text"] for message in messages if isinstance(message, dict) and message.get("type") == "message"
+              for part in (message.get("content") or []) if isinstance(part, dict)
+              and part.get("type") == "output_text" and isinstance(part.get("text"), str)]
+    text = "".join(chunks).strip()
+    if not text.startswith("{"):
+        return {}
+    def unique_members(pairs):
+        members = dict(pairs)
+        if len(members) != len(pairs):
+            raise ValueError("Duplicate JSON member")
+        return members
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique_members)
+    properties = schema.get("properties", {})
+    kept, seen = {}, set()
+    remaining = text[1:].lstrip()
+    while remaining:
+        try:
+            key, offset = decoder.raw_decode(remaining)
+            if not isinstance(key, str) or key not in properties or key in seen:
+                return {}
+            remaining = remaining[offset:].lstrip()
+            if not remaining.startswith(":"):
+                break
+            remaining = remaining[1:].lstrip()
+            value, offset = decoder.raw_decode(remaining)
+        except ValueError:
+            break
+        tail = remaining[offset:].lstrip()
+        if not tail or tail[0] not in ",}":
+            break
+        seen.add(key)
+        if Draft202012Validator(properties[key]).is_valid(value):
+            kept[key] = value
+        if tail[0] == "}":
+            break
+        remaining = tail[1:].lstrip()
+    return kept
 
 
 def _token_count(values: dict[str, Any], key: str) -> int | None:
@@ -167,27 +239,35 @@ class OpenAIInterpreter:
 
     def _respond(self, *, stage: str, prompt: str, schema: dict[str, Any],
                  image: bytes | None = None, mime: str | None = None,
+                 source_images: tuple[tuple[bytes, str], ...] = (),
+                 complete_guideline: bool = False,
                  deadline: float | None = None, clock: Callable[[], float] = time.monotonic) -> Response:
         schema_name, output_limit = {
             "visual": ("memo_visual_evidence", VISUAL_OUTPUT_LIMIT),
             "marking": ("memo_marking_interpretation", 4096),
             "guideline_verify": ("memo_guideline_verification", 4096),
         }.get(stage, ("memo_mark_semantics", SEMANTIC_OUTPUT_LIMIT))
+        if complete_guideline:
+            schema_name, output_limit = "memo_complete_guideline", GUIDELINE_OUTPUT_LIMIT
+        if stage in PRIMARY_OUTPUT_LIMITS:
+            schema_name, output_limit = f"memo_{stage}_source_guideline", PRIMARY_OUTPUT_LIMITS[stage]
         transport_schema = _transport_schema(schema)
-        image_ceiling = _image_token_ceiling(image) if image is not None else 0
-        text_ceiling = len(prompt.encode("utf-8")) + len(json.dumps(transport_schema).encode("utf-8")) + 2048
-        input_ceiling = text_ceiling + image_ceiling
+        input_ceiling = _input_ceiling(prompt, transport_schema, image)
+        if source_images:
+            if image is not None or stage not in PRIMARY_OUTPUT_LIMITS or len(source_images) > 20:
+                raise ProviderError("OPENAI_IMAGE_LIMIT", "The source group is outside the supported request envelope.")
+            input_ceiling, output_limit = _source_group_limits(stage, input_ceiling, source_images)
         # Reserve every input token at the highest enabled write price. Output
         # limits include reasoning tokens, so these are reserved exactly once.
         reserved = input_ceiling * CACHE_WRITE_RATE + output_limit * OUTPUT_RATE
         content = [{"type": "input_text", "text": prompt}]
-        if image is not None:
-            encoded = base64.b64encode(image).decode("ascii")
-            content.append({"type": "input_image", "detail": "high", "image_url": f"data:{mime};base64,{encoded}"})
+        for data, content_type in ((image, mime),) if image is not None else source_images:
+            encoded = base64.b64encode(data).decode("ascii")
+            content.append({"type": "input_image", "detail": "high", "image_url": f"data:{content_type};base64,{encoded}"})
         body = {
             "model": MODEL,
             "service_tier": "default",
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "medium" if complete_guideline or stage in PRIMARY_OUTPUT_LIMITS else "low"},
             "store": False,
             "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
             "truncation": "disabled",
@@ -201,7 +281,8 @@ class OpenAIInterpreter:
             raise ProviderError("VISUAL_PHASE_BUDGET_EXCEEDED", "The visual processing budget is exhausted.")
         reservation = self.ledger.reserve(stage, reserved)
         started = clock()
-        timeout = min(75.0, deadline - started) if deadline is not None else 75.0
+        timeout_limit = 150.0 if complete_guideline or stage in PRIMARY_OUTPUT_LIMITS else 75.0
+        timeout = min(timeout_limit, deadline - started) if deadline is not None else timeout_limit
         if timeout <= 0:
             raise ProviderError("VISUAL_PHASE_BUDGET_EXCEEDED", "The visual processing budget is exhausted.")
 
@@ -235,8 +316,11 @@ class OpenAIInterpreter:
         model_verified = isinstance(model, str) and bool(re.fullmatch(r"gpt-6-luna(?:-\d{4}-\d{2}-\d{2})?", model))
         usage = _usage(payload)
         status = payload.get("status")
+        response_id = payload.get("id")
+        response_verified = isinstance(response_id, str) and bool(re.fullmatch(r"resp_[A-Za-z0-9_-]+", response_id))
         contract_ok = (
             model_verified and payload.get("service_tier") == "default" and usage
+            and (stage not in PRIMARY_OUTPUT_LIMITS or response_verified)
             and usage["input_tokens"] <= input_ceiling and usage["output_tokens"] <= output_limit
             and usage["estimated_upper_cost_nusd"] <= reserved
         )
@@ -246,6 +330,8 @@ class OpenAIInterpreter:
             reason = (payload.get("incomplete_details") or {}).get("reason") if isinstance(payload.get("incomplete_details"), dict) else None
             error = ProviderError("OPENAI_CONTENT_REJECTED" if reason == "content_filter" else "OPENAI_INCOMPLETE",
                                   "OpenAI did not complete the structured interpretation.", category="content_request")
+            if source_images and contract_ok and reason == "max_output_tokens" and isinstance(payload.get("output"), list):
+                error.partial_source_results = _completed_group_members(payload["output"], schema)
         elif status != "completed":
             error = ProviderError("OPENAI_SERVICE_UNAVAILABLE", "OpenAI did not complete the request.")
         else:
@@ -271,6 +357,9 @@ class OpenAIInterpreter:
             "status": error.code if error else "success", "elapsed_ms": elapsed,
             "usage": usage, "quota": quota,
             "charged_budget_nusd": usage["estimated_upper_cost_nusd"] if contract_ok else reserved,
+            **({"usage_verified": bool(contract_ok), "response_id": response_id if response_verified else None,
+                "service_tier": "default" if payload.get("service_tier") == "default" else None}
+               if stage in PRIMARY_OUTPUT_LIMITS else {}),
         })
         if error:
             raise error
@@ -331,3 +420,22 @@ class OpenAIInterpreter:
         from .guideline_verification import STYLE, VERIFY_PROMPT, verification_schema
         return self._respond(stage="guideline_verify", prompt=VERIFY_PROMPT + "\n" + STYLE + "\nSOURCE PACKET:\n"
                              + json.dumps(packet, ensure_ascii=False), schema=verification_schema(), image=crop, mime=mime)
+
+    def complete_guideline(self, prompt: str, schema: dict[str, Any], crop: bytes, mime: str,
+                           *, deadline: float) -> Response:
+        return self._respond(stage="guideline_verify", prompt=prompt, schema=schema, image=crop,
+                             mime=mime, complete_guideline=True, deadline=deadline)
+
+    def primary_guideline(self, stage: str, prompt: str, schema: dict[str, Any], crop: bytes, mime: str,
+                          *, deadline: float) -> Response:
+        if stage not in PRIMARY_OUTPUT_LIMITS or self.ledger.synthetic or not self.ledger.bound_trial_job_id:
+            raise ProviderError("OPENAI_POLICY_BLOCKED", "Primary interpretation requires a bound trial.")
+        return self._respond(stage=stage, prompt=prompt, schema=schema, image=crop, mime=mime, deadline=deadline)
+
+    def source_guidelines(self, stage: str, prompt: str, schema: dict[str, Any], images: tuple[tuple[bytes, str], ...],
+                          *, deadline: float) -> Response:
+        if stage not in PRIMARY_OUTPUT_LIMITS or self.ledger.synthetic or not self.ledger.bound_trial_job_id:
+            raise ProviderError("OPENAI_POLICY_BLOCKED", "Luna source conversion requires a bound authorisation.")
+        if not images or any(mime not in {"image/png", "image/jpeg"} for _, mime in images):
+            raise ProviderError("OPENAI_IMAGE_INVALID", "The source group has no supported source images.")
+        return self._respond(stage=stage, prompt=prompt, schema=schema, source_images=images, deadline=deadline)

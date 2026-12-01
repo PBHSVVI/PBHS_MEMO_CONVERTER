@@ -124,6 +124,63 @@ def test_verified_draft_reuses_exact_audit_without_provider_io():
     assert "verification_calls" not in reuse["summary"]
 
 
+def test_cached_verified_alternatives_use_source_boundary_before_mark_admission():
+    from engine.src.memo_engine.canonical import _content_segments, _split_alternative_segments
+
+    structure, normalized, visual = inputs()
+    q = structure["questions"][0]
+    first = visual["evidence"][0]
+    source_asset = first["rendered_asset_ref"]
+    visual["evidence"].append({
+        **first, "evidence_id": "second", "transcription": "OR 3+2=5",
+        "normalized_math": "3+2=5",
+    })
+    q["visual_solution_segments"] = [{
+        "text": "3+2=5", "raw_transcription": "OR 3+2=5",
+        "interpretation_evidence_id": "second", "rendered_asset_ref": source_asset, "evidence_order": 2,
+    }]
+    q["marking_interpretation"]["unconfirmed"] = [
+        {"category": "proposed", "criterion_id": "first-mark", "count": 2, "code": "M",
+         "descriptor": "First permitted solution", "solution_evidence_ids": ["e0"], "alternative": 0},
+        {"category": "proposed", "criterion_id": "second-mark", "count": 2, "code": "M",
+         "descriptor": "Second permitted solution", "solution_evidence_ids": ["second"], "alternative": 1},
+    ]
+    before = copy.deepcopy(structure)
+    saved = verify_guideline(before, normalized, visual, load_crop=lambda _: CROP, verifier=verify)
+    immutable_saved = copy.deepcopy(saved)
+    result = verify_guideline(structure, normalized, visual, cached=saved, verifier=None,
+                              load_crop=lambda _: pytest.fail("exact verification cannot cause any reads"))
+    assert saved == immutable_saved
+    assert result["summary"]["verified_questions"] == 1
+    assert len(q["mark_points"]) == 2
+    assert q["computed_shorthand_marks"] == 2
+    branches = _split_alternative_segments(_content_segments(q, []))
+    assert [[s["interpretation_evidence_id"] for s in branch] for branch in branches] == [["e0"], ["second"]]
+
+
+def test_duplicate_awards_still_fail_when_two_points_share_one_unsegmented_step():
+    structure, normalized, visual = inputs([
+        {**criterion(code="M"), "descriptor": "First award"},
+        {**criterion(code="M"), "descriptor": "Second award with no distinct source link"},
+    ])
+    audit = verify_guideline(structure, normalized, visual, load_crop=lambda _: CROP, verifier=verify)
+    assert audit["summary"]["rejection_duplicate_award"] == 1
+    assert not structure["questions"][0]["mark_points"]
+
+
+def test_equivalent_answer_wording_does_not_create_an_unverified_award_branch():
+    structure, normalized, visual = inputs()
+    question = structure["questions"][0]
+    visual["evidence"].append({
+        **visual["evidence"][0], "evidence_id": "equivalent", "transcription": "OR 3+2=5",
+        "normalized_math": "3+2=5",
+    })
+    audit = verify_guideline(structure, normalized, visual, load_crop=lambda _: CROP, verifier=verify)
+    assert audit["summary"]["verified_questions"] == 1
+    assert question["computed_shorthand_marks"] == 2
+    assert not any(segment.get("source_alternative_start") for segment in question["visual_solution_segments"])
+
+
 def legacy_response(packet, crop, mime):
     result = verify(packet, crop, mime)
     result.value["selected_ids"] = packet["solution_ids"]

@@ -12,7 +12,18 @@ from engine.src.memo_engine.mathematical_consistency import (
     NOT_CHECKED,
     check_canonical_mathematics,
     check_expression,
+    check_numeric_assignments,
 )
+
+
+def test_named_numeric_result_is_checked_against_bounded_powers_and_rounding():
+    formula = r"A=500(1{,}04)^3"
+    assert check_numeric_assignments([formula, r"A=\text{R}562{,}43"])[0]["passed"]
+    assert not check_numeric_assignments([formula, r"A=\text{R}565{,}00"])[0]["passed"]
+    assert check_numeric_assignments([formula, r"B=\text{R}565{,}00"]) == []
+    assert check_numeric_assignments([formula, "A=4x", r"A=\text{R}565{,}00"]) == []
+    assert check_expression("-2^2=-4")[0]["status"] == CHECKED_PASS
+    assert check_expression("2^1234567=3")[0]["reason"] == "exponent_limit"
 
 
 @pytest.mark.parametrize(
