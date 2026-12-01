@@ -95,6 +95,7 @@ def test_confirm_current_keeps_durable_guard_and_reports_restoration_success():
 def test_reload_model_does_not_create_a_duplicate_restoration():
     page = PAGE.read_text(encoding="utf-8")
     load = page.split("async function loadReviewState()", 1)[1].split("async function updateBatchPanel", 1)[0]
-    assert "stagedCorrections()" in load
+    assert "confirmedCorrectionHistory()" in load
+    assert "effectiveStagedCorrections(effectiveConfirmedCorrections(confirmed))" in load
     assert "submit-correction" not in load
     assert "confirm-correction" not in load
