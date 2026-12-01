@@ -41,6 +41,20 @@ def request(path, key, *, access=None, method="GET", body=None):
 
 def create_staff(db, email, *, active):
     password = "Az7!" + secrets.token_urlsafe(24)
+    existing = db._request_json("GET", f"/rest/v1/department_profiles?email=eq.{quote(email)}"
+                                      "&select=user_id,display_name,role,active")
+    if existing:
+        if (len(existing) != 1 or existing[0]["display_name"] != "Disposable conversion qualification"
+                or existing[0]["role"] != "teacher" or existing[0]["active"]):
+            raise ValueError("Refusing to modify a non-disposable or active account")
+        user = str(UUID(existing[0]["user_id"]))
+        if db._request_json("GET", f"/rest/v1/jobs?user_id=eq.{user}&select=id&limit=1"):
+            raise ValueError("The authorised disposable account already has a conversion")
+        status, _ = request(f"/auth/v1/admin/users/{user}", db.secret, method="PUT", body={"password": password})
+        if status != 200:
+            raise ValueError("Could not reopen the unused synthetic account")
+        db._request_json("PATCH", f"/rest/v1/department_profiles?user_id=eq.{user}", body={"active": active})
+        return user, email, password
     status, identity = request("/auth/v1/admin/users", db.secret, method="POST",
                                body={"email": email, "password": password, "email_confirm": True})
     if status not in {200, 201}:
@@ -59,7 +73,7 @@ def create_staff(db, email, *, active):
 
 def sign_in(page, account):
     page.goto(APP)
-    page.get_by_label("Email", exact=True).fill(account[1])
+    page.get_by_label("Email address", exact=True).fill(account[1])
     page.get_by_label("Password", exact=True).fill(account[2])
     page.get_by_role("button", name="Sign in", exact=True).click()
 
@@ -87,12 +101,15 @@ def run():
             context = browser.new_context(accept_downloads=True)
             page = context.new_page()
             sign_in(page, owner)
+            page.get_by_role("button", name="Upload memo", exact=True).wait_for()
+            print("Authenticated staff workspace opened in the live browser", flush=True)
             page.get_by_role("button", name="Upload memo", exact=True).click()
             page.locator('input[type="file"]').set_input_files(str(FIXTURE.resolve()))
             for label, value in (("Subject", "mathematics"), ("Form", "3"), ("Assessment type", "examination"),
                                  ("Term", "4"), ("Year", "2026"), ("Paper", "1"), ("Time allocation unit", "minutes")):
                 page.get_by_label(re.compile("^" + label)).select_option(value)
             page.get_by_label("Time allocation value").fill("10")
+            print("Browser selected the original synthetic source and filing fields", flush=True)
             with page.expect_response(lambda r: r.url.endswith("/functions/v1/dispatch-memo") and r.request.method == "POST") as dispatched:
                 page.get_by_role("button", name="Upload and convert").click()
             assert dispatched.value.status == 202 or dispatched.value.status == 200
